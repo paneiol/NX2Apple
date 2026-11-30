@@ -665,7 +665,8 @@ static UIMenuElement *nspb_amiibo_menu(void) {
     }];
     if (!files.count) return nil;
     const char *selection_env = getenv("DM_AMIIBO");
-    NSString *selection = selection_env ? @(selection_env) : [doc stringByAppendingPathComponent:@"amiibo.txt"];
+    NSString *selection = selection_env ? [NSString stringWithUTF8String:selection_env]
+                                        : [doc stringByAppendingPathComponent:@"amiibo.txt"];
     NSString *now = [NSString stringWithContentsOfFile:selection encoding:NSUTF8StringEncoding error:nil] ?: @"";
     now = [now stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
     void (^put)(NSString *) = ^(NSString *path) {
@@ -673,7 +674,9 @@ static UIMenuElement *nspb_amiibo_menu(void) {
         [text writeToFile:selection atomically:YES encoding:NSUTF8StringEncoding error:nil];
     };
     NSMutableArray<UIMenuElement *> *children = [NSMutableArray array];
-    [children addObject:[UIAction actionWithTitle:@"None" image:nil identifier:nil handler:^(__kindof UIAction *__unused act) { put(@""); }]];
+    UIAction *none = [UIAction actionWithTitle:@"None" image:nil identifier:nil handler:^(__kindof UIAction *__unused act) { put(@""); }];
+    none.state = now.length ? UIMenuElementStateOff : UIMenuElementStateOn;
+    [children addObject:none];
     for (NSString *path in files) {
         UIAction *a = [UIAction actionWithTitle:path.lastPathComponent.stringByDeletingPathExtension image:nil identifier:nil handler:^(__kindof UIAction *__unused act) {
             put(path);
@@ -682,9 +685,7 @@ static UIMenuElement *nspb_amiibo_menu(void) {
         [children addObject:a];
     }
     NSString *current = now.length ? now.lastPathComponent.stringByDeletingPathExtension : @"None";
-    UIMenu *menu = [UIMenu menuWithTitle:@"Amiibo" image:nil identifier:nil options:0 children:children];
-    if ([menu respondsToSelector:@selector(setSubtitle:)]) menu.subtitle = current;
-    return menu;
+    return [UIMenu menuWithTitle:[NSString stringWithFormat:@"Amiibo — %@", current] image:nil identifier:nil options:0 children:children];
 }
 
 static NSArray<UIMenuElement *> *nspb_game_menu_items(void) {
