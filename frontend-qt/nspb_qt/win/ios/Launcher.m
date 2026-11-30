@@ -654,11 +654,16 @@ static UIMenuElement *nspb_game_menu_row(NspbModel *m, NspbSetting *s) {
 static UIMenuElement *nspb_amiibo_menu(void) {
     NSFileManager *fm = NSFileManager.defaultManager;
     NSString *doc = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES)[0];
-    NSArray<NSString *> *entries = [fm contentsOfDirectoryAtPath:[doc stringByAppendingPathComponent:@"amiibo"] error:nil];
+    NSString *folder = [doc stringByAppendingPathComponent:@"amiibo"];
+    // contentsOfDirectoryAtPath: returns names, and the host fopen()s what amiibo.txt holds, so
+    // every entry is made absolute here: a bare name would only resolve against the app's cwd.
+    NSArray<NSString *> *entries = [fm contentsOfDirectoryAtPath:folder error:nil];
     NSMutableArray<NSString *> *files = [NSMutableArray array];
-    for (NSString *path in entries) {
-        NSString *ext = path.pathExtension.lowercaseString;
-        if ([ext isEqualToString:@"bin"] || [ext isEqualToString:@"nfc"]) [files addObject:path];
+    for (NSString *name in entries) {
+        NSString *ext = name.pathExtension.lowercaseString;
+        if ([ext isEqualToString:@"bin"] || [ext isEqualToString:@"nfc"]) {
+            [files addObject:[folder stringByAppendingPathComponent:name]];
+        }
     }
     [files sortUsingComparator:^NSComparisonResult(NSString *a, NSString *b) {
         return [a.lastPathComponent localizedCaseInsensitiveCompare:b.lastPathComponent];
