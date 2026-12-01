@@ -1,0 +1,108 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: seedds <seedds@gmail.com>
+Date: Tue, 1 Dec 2026 09:58:37 +0100
+Subject: [PATCH] amiibo: follow the path the in-game menu writes into
+ DM_AMIIBO's file
+
+dm_amiibo_select parsed the content of the file DM_AMIIBO names as a dump or an ID, but the picker writes the chosen dump's path there, so the path text was parsed as NFC data and detection never found a tag. Split the file parsing into dm_amiibo_read and follow one indirection: a first line that is not an ID or a dump is opened as the dump. t_amiibo covers a Flipper and a raw dump named through the selection file, whitespace and self-reference, and StartDetection logs once why no tag was found.
+
+Upstream-Status: pending
+Reason: Virtual amiibo: the menu's selection file holds a path, which the parser now follows
+Issue: none
+
+---
+ dm/host/amiibo.h         | 28 +++++++++++++++++++++-------
+ dm/host/hle_sdk16.c      |  7 +++++++
+ dm/host/tests/t_amiibo.c |  8 ++++++++
+ 3 files changed, 36 insertions(+), 7 deletions(-)
+
+diff --git a/dm/host/amiibo.h b/dm/host/amiibo.h
+index 0e02b33..9279e4e 100644
+--- a/dm/host/amiibo.h
++++ b/dm/host/amiibo.h
+@@ -2,7 +2,8 @@
+ // structures, the device states and the stored application area without a game, a Mac or an NFC reader.
+ //
+ // DM_AMIIBO is the amiibo ID, 16 hex digits as amiibo databases list them (Link, Super Smash Bros. series: 01000000 00040002), or the path of a file that holds one. The
+-// file is read again at every StartDetection, so writing another ID into it swaps the amiibo between scans, and emptying it takes the amiibo away. No amiibo dump or key
++// in-game menu instead writes the chosen dump's path there (Documents/amiibo.txt), and that one indirection is followed too. The
++// file is read again at every StartDetection, so writing another ID into it swaps the amiibo between scans, and emptying it takes the amiibo away. No amiibo key
+ // is used: the game sees the amiibo's identity (ModelInfo), an owner and nickname (RegisterInfo) and the application area it creates, which the host keeps in
+ // <amiibo folder>/<ID>.area (DM_AMIIBO_DIR, else an amiibo folder beside DM_SAVE). Layouts and results as Horizon's nfp service answers them (libnx nfp.h for the
+ // structures; Ryujinx and yuzu for the result descriptions and the device states).
+@@ -90,12 +91,10 @@ static inline int dm_amiibo_flipper(const char *text, uint8_t id[8]) {
+     memcpy(id, a, 4); memcpy(id + 4, b, 4);
+     return dm_amiibo_id_sane(id);
+ }
+-// DM_AMIIBO: an ID, or a file holding one, a raw NTAG215 dump (.bin) or a Flipper text dump (.nfc).
+-// The original file is only read: application-area changes stay in the separate <ID>.area file.
+-static inline int dm_amiibo_select(const char *env, uint8_t id[8]) {
+-    if (!env || !*env) return 0;
+-    if (dm_amiibo_parse_id(env, id)) return 1;
+-    FILE *f = fopen(env, "rb");
++// The file DM_AMIIBO may name: a Flipper text dump (.nfc), a raw NTAG215 dump (.bin) or text holding
++// the ID. The original file is only read: application-area changes stay in the separate <ID>.area file.
++static inline int dm_amiibo_read(const char *path, uint8_t id[8]) {
++    FILE *f = fopen(path, "rb");
+     if (!f) return 0;
+     char data[65537]; size_t n = fread(data, 1, sizeof data - 1, f); fclose(f); data[n] = 0;
+     if (dm_amiibo_flipper(data, id)) return 1;
+@@ -103,6 +102,21 @@ static inline int dm_amiibo_select(const char *env, uint8_t id[8]) {
+     char *end = strpbrk(data, "\r\n"); if (end) *end = 0;
+     return dm_amiibo_parse_id(data, id);
+ }
++// DM_AMIIBO: an ID, or a file holding one. The in-game menu instead writes the chosen dump's path
++// into that file (Documents/amiibo.txt), so one indirection is followed: a first line that is not an
++// ID and not a dump is opened as the dump itself. One level only, so a file naming itself cannot loop.
++static inline int dm_amiibo_select(const char *env, uint8_t id[8]) {
++    if (!env || !*env) return 0;
++    if (dm_amiibo_parse_id(env, id)) return 1;
++    if (dm_amiibo_read(env, id)) return 1;
++    FILE *f = fopen(env, "rb");
++    if (!f) return 0;
++    char path[1100]; size_t n = fread(path, 1, sizeof path - 1, f); fclose(f); path[n] = 0;
++    char *end = strpbrk(path, "\r\n"); if (end) *end = 0;
++    char *p = path; while (*p == ' ' || *p == '\t') p++;
++    if (!*p) return 0;
++    return dm_amiibo_read(p, id);
++}
+ static inline void dm_amiibo_id_text(const uint8_t id[8], char out[17]) { for (int i = 0; i < 8; i++) snprintf(out + 2 * i, 3, "%02x", id[i]); }
+ 
+ // The stored application area: "DMAB", version 1, the access ID, the write counter, the size, then the area
+diff --git a/dm/host/hle_sdk16.c b/dm/host/hle_sdk16.c
+index a8390b4..3d5f0bf 100644
+--- a/dm/host/hle_sdk16.c
++++ b/dm/host/hle_sdk16.c
+@@ -299,6 +299,13 @@ HLE_FORCE("_ZN2nn3nfp14StartDetectionERKNS0_12DeviceHandleE", "start tag detecti
+     if (found) { char t[17]; dm_amiibo_id_text(g_amiibo.id, t); LOG("nfp: amiibo %s found%s", t, g_amiibo.has_area ? " (with an application area)" : ""); }
+     pthread_mutex_unlock(&g_amiibo_mu);
+     if (ev) hle_signal_system_event(ev);
++    if (!found) {   // once per process: a log.txt shows whether the selection was read at all
++        static _Atomic int logged;
++        if (!atomic_exchange(&logged, 1)) {
++            const char *e = getenv("DM_AMIIBO");
++            LOG("nfp: no amiibo tag: DM_AMIIBO %s holds no ID and no readable dump (the menu's None, or a file that is not there)", e && *e ? e : "(unset)");
++        }
++    }
+     return RES_OK;
+ }
+ HLE_FORCE("_ZN2nn3nfp13StopDetectionERKNS0_12DeviceHandleE", "stop tag detection (a found amiibo is taken away, an unflushed area dropped)", Result, h_nfp_Stop, const NfpDeviceHandle *h) {
+diff --git a/dm/host/tests/t_amiibo.c b/dm/host/tests/t_amiibo.c
+index 7317b6e..e5e130b 100644
+--- a/dm/host/tests/t_amiibo.c
++++ b/dm/host/tests/t_amiibo.c
+@@ -40,6 +40,14 @@ int main(void) {
+     char flip_path[300]; snprintf(flip_path, sizeof flip_path, "%s/link.nfc", dir);
+     write_file(flip_path, "Filetype: Flipper NFC device\nDevice type: NTAG215\nPage 21: 01 00 00 00\nPage 22: 00 04 00 02\n");
+     assert(dm_amiibo_select(flip_path, id) && !memcmp(id, LINK, 8));
++    // The in-game menu's selection file holds the chosen dump's path, not an ID: follow it once
++    char pick[700];
++    snprintf(pick, sizeof pick, "%s\n", flip_path); write_file(sel, pick);
++    assert(dm_amiibo_select(sel, id) && !memcmp(id, LINK, 8));
++    snprintf(pick, sizeof pick, "  %s  \r\n", raw_path); write_file(sel, pick);
++    assert(dm_amiibo_select(sel, id) && !memcmp(id, LINK, 8));
++    write_file(sel, sel); assert(!dm_amiibo_select(sel, id));   // a file naming itself does not loop
++    write_file(sel, "/nonexistent/amiibo/link.nfc\n"); assert(!dm_amiibo_select(sel, id));
+     write_file(flip_path, "Filetype: Flipper NFC device\nPage 21: 00 00 00 00\nPage 22: 00 00 00 00\n");
+     assert(!dm_amiibo_select(flip_path, id));   // an erased page is not an amiibo
+ 
