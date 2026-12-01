@@ -62,3 +62,4 @@
 0071-build-seed-do-not-mistake-zero-windows-directory.patch
 0072-romfs-read-files-inside-images-on-windows.patch
 0073-amiibo-virtual-tags-from-ids-raw-dumps-and-flipp.patch
+0074-framework-name-documents-amiibo-txt-so-the-shell.patch

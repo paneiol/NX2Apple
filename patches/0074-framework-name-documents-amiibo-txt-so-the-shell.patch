@@ -1,0 +1,47 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: seedds <seedds@gmail.com>
+Date: Mon, 30 Nov 2026 20:46:03 +0100
+Subject: [PATCH] framework: name Documents/amiibo.txt so the shell path finds
+ the tag
+
+The shared shell app starts each game through dm/ios/framework/ShellGlue.m, which never runs main.m's boot_env, so DM_AMIIBO stayed unset and nfp::Initialize logged 'finds no amiibo tag': nfc::IsNfcEnabled answered false and no tag call was ever made. Set DM_AMIIBO (and create Documents/amiibo) in dm_glue_start_game, before dm_host_preload_start, as main.m does for the one-game app. An explicit setting still wins.
+
+Upstream-Status: pending
+Reason: Virtual amiibo: the shell app's framework path never set DM_AMIIBO, so no tag was found
+Issue: none
+
+---
+ dm/ios/framework/ShellGlue.m | 13 +++++++++++++
+ 1 file changed, 13 insertions(+)
+
+diff --git a/dm/ios/framework/ShellGlue.m b/dm/ios/framework/ShellGlue.m
+index 37c7bef..68ae71e 100644
+--- a/dm/ios/framework/ShellGlue.m
++++ b/dm/ios/framework/ShellGlue.m
+@@ -19,6 +19,18 @@ void front_ios_focus_event(int ev);
+ 
+ __attribute__((used, visibility("default"))) const int dm_glue_version = DM_GLUE_VERSION;
+ 
++// Virtual amiibo (dm/host/amiibo.h): the shell app never runs main.m's boot_env, so the framework
++// names the selection file itself. Documents/amiibo holds the player's raw .bin / Flipper .nfc dumps
++// and the in-game menu writes the chosen one's path to Documents/amiibo.txt, which amiibo.h re-reads
++// at every StartDetection. An explicit DM_AMIIBO in the game's settings still wins.
++static void amiibo_env(void) {
++    NSString *doc = [NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES) firstObject];
++    if (!doc) return;
++    NSString *folder = [doc stringByAppendingPathComponent:@"amiibo"];
++    [NSFileManager.defaultManager createDirectoryAtPath:folder withIntermediateDirectories:YES attributes:nil error:nil];
++    setenv("DM_AMIIBO", [[doc stringByAppendingPathComponent:@"amiibo.txt"] fileSystemRepresentation], 0);
++}
++
+ static char **g_argv __attribute__((section("__DATA,__dm_keep")));
+ static int g_argc __attribute__((section("__DATA,__dm_keep")));
+ static int g_boot_ok;
+@@ -27,6 +39,7 @@ __attribute__((used, visibility("default")))
+ const char *dm_glue_start_game(const char *const *argv, int argc, const void *game_image) {
+     if (argc < 2 || !game_image) return "The game's start arguments are incomplete.";
+     front_hud_env();   // before the early loading below can make a device (main.m's order)
++    amiibo_env();      // Documents/amiibo.txt, which the in-game menu's picker writes
+     dm_set_game_image_header(game_image);
+     for (int i = 0; i < g_argc; i++) free(g_argv[i]);
+     free(g_argv);
