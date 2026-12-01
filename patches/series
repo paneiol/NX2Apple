@@ -57,3 +57,10 @@
 0066-tools-tests-a-changed-nso-syms-py-rewrites-again.patch
 0067-ios-a-game-framework-s-copies-are-clones-of-the.patch
 0068-mods-support.patch
+0069-mods-apply-only-the-pchtxt-of-the-game-s-own-bui.patch
+0070-shared-fonts-accept-a-windows-ttc-source-font.patch
+0071-build-seed-do-not-mistake-zero-windows-directory.patch
+0072-romfs-read-files-inside-images-on-windows.patch
+0073-amiibo-virtual-tags-from-ids-raw-dumps-and-flipp.patch
+0074-framework-name-documents-amiibo-txt-so-the-shell.patch
+0075-amiibo-follow-the-path-the-in-game-menu-writes-i.patch

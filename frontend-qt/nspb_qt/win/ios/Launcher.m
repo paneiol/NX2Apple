@@ -649,6 +649,50 @@ static UIMenuElement *nspb_game_menu_row(NspbModel *m, NspbSetting *s) {
     return sub;
 }
 
+// Documents/amiibo holds the player's raw .bin and Flipper .nfc files. A pick writes the path into
+// Documents/amiibo.txt, which the host reads again at the game's next detection. None clears it.
+static UIMenuElement *nspb_amiibo_menu(void) {
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSString *doc = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES)[0];
+    NSString *folder = [doc stringByAppendingPathComponent:@"amiibo"];
+    // contentsOfDirectoryAtPath: returns names, and the host fopen()s what amiibo.txt holds, so
+    // every entry is made absolute here: a bare name would only resolve against the app's cwd.
+    NSArray<NSString *> *entries = [fm contentsOfDirectoryAtPath:folder error:nil];
+    NSMutableArray<NSString *> *files = [NSMutableArray array];
+    for (NSString *name in entries) {
+        NSString *ext = name.pathExtension.lowercaseString;
+        if ([ext isEqualToString:@"bin"] || [ext isEqualToString:@"nfc"]) {
+            [files addObject:[folder stringByAppendingPathComponent:name]];
+        }
+    }
+    [files sortUsingComparator:^NSComparisonResult(NSString *a, NSString *b) {
+        return [a.lastPathComponent localizedCaseInsensitiveCompare:b.lastPathComponent];
+    }];
+    if (!files.count) return nil;
+    const char *selection_env = getenv("DM_AMIIBO");
+    NSString *selection = selection_env ? [NSString stringWithUTF8String:selection_env]
+                                        : [doc stringByAppendingPathComponent:@"amiibo.txt"];
+    NSString *now = [NSString stringWithContentsOfFile:selection encoding:NSUTF8StringEncoding error:nil] ?: @"";
+    now = [now stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    void (^put)(NSString *) = ^(NSString *path) {
+        NSString *text = path.length ? [path stringByAppendingString:@"\n"] : @"";
+        [text writeToFile:selection atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    };
+    NSMutableArray<UIMenuElement *> *children = [NSMutableArray array];
+    UIAction *none = [UIAction actionWithTitle:@"None" image:nil identifier:nil handler:^(__kindof UIAction *__unused act) { put(@""); }];
+    none.state = now.length ? UIMenuElementStateOff : UIMenuElementStateOn;
+    [children addObject:none];
+    for (NSString *path in files) {
+        UIAction *a = [UIAction actionWithTitle:path.lastPathComponent.stringByDeletingPathExtension image:nil identifier:nil handler:^(__kindof UIAction *__unused act) {
+            put(path);
+        }];
+        a.state = [path isEqualToString:now] ? UIMenuElementStateOn : UIMenuElementStateOff;
+        [children addObject:a];
+    }
+    NSString *current = now.length ? now.lastPathComponent.stringByDeletingPathExtension : @"None";
+    return [UIMenu menuWithTitle:[NSString stringWithFormat:@"Amiibo — %@", current] image:nil identifier:nil options:0 children:children];
+}
+
 static NSArray<UIMenuElement *> *nspb_game_menu_items(void) {
     NSArray<NSString *> *names = @[@"2D", @"3D", @"Tap"];
     NSMutableArray<UIAction *> *layouts = [NSMutableArray array];
@@ -686,6 +730,8 @@ static NSArray<UIMenuElement *> *nspb_game_menu_items(void) {
     if (!placed) {
         [items insertObject:[UIMenu menuWithTitle:@"" image:nil identifier:nil options:UIMenuOptionsDisplayInline children:@[layout]] atIndex:0];
     }
+    UIMenuElement *amiibo = nspb_amiibo_menu();
+    if (amiibo) [items insertObject:amiibo atIndex:0];
     void *quit = dm_quit_menu();
     if (quit) {
         UIMenu *qm = CFBridgingRelease(quit);
