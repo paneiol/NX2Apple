@@ -1,0 +1,31 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: seedds <seedds@gmail.com>
+Date: Wed, 2 Dec 2026 21:19:56 +0100
+Subject: [PATCH] build seed: keep file sizes from DirEntry.stat
+
+The zero-Windows-ID rebase used lstat for every entry, which bypassed the large-seed test's DirEntry.stat size override and dropped a synthetic 44 GiB file to its on-disk size. Only directory identity needs lstat; file type and size come from DirEntry.stat as before. Both the zero-ID and over-32-GiB tests pass.
+
+Upstream-Status: pending
+Reason: Build seed: preserve DirEntry.stat file sizes while using lstat only for Windows directory identity
+Issue: none
+
+---
+ dm/tools/build_seed.py | 5 +----
+ 1 file changed, 1 insertion(+), 4 deletions(-)
+
+diff --git a/dm/tools/build_seed.py b/dm/tools/build_seed.py
+index 8e6863e..68e9a47 100755
+--- a/dm/tools/build_seed.py
++++ b/dm/tools/build_seed.py
+@@ -422,10 +422,7 @@ def _verify_no_symlinks_or_unsafe_names(root_dir):
+             except ValueError as exc:
+                 return False, str(exc), total_bytes
+             try:
+-                # Windows' DirEntry.stat(follow_symlinks=False) leaves st_dev/st_ino at zero,
+-                # making every sibling directory look like the same loop. lstat() opens the path
+-                # and returns its real identity on Windows; it also does not follow symlinks.
+-                est = os.lstat(entry.path)
++                est = entry.stat(follow_symlinks=False)
+             except OSError as exc:
+                 return False, f'cannot stat {entry.path}: {exc}', total_bytes
+             if entry.is_symlink() or _is_symlink_or_reparse(entry.path, est):

@@ -53,3 +53,4 @@
 0092-time-add-a-live-day-offset-for-daily-game-limits.patch
 0093-ios-expose-direct-amiibo-scans-and-the-live-cloc.patch
 0094-mods-carry-full-nsos-that-add-a-module.patch
+0095-build-seed-keep-file-sizes-from-direntry-stat.patch
