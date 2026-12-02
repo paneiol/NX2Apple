@@ -1,0 +1,173 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: seedds <seedds@gmail.com>
+Date: Wed, 2 Dec 2026 20:31:31 +0100
+Subject: [PATCH] mods: carry full NSOs that add a module
+
+BatchCooking ships exefs/subsdk9, a full NSO BOTW does not have. Accept a new module name beside the profile's modules, skip only the base-build comparison that has no base, and carry DM_MODS_ADDED through the rewrite, gen_embed's module list, the app's env.txt and main.c's load list. Ordinary replacements still require the same build ID, and IPS/pchtxt discovery is unchanged. Covers the staging path in test_mod_apply; main.c passes clang -fsyntax-only with BOTW's profile and build_ipa.sh passes bash -n.
+
+Upstream-Status: pending
+Reason: Code mods: support full NSO modules a mod adds to the game (BatchCooking's subsdk9), through rewrite, packaging and host loading
+Issue: none
+
+---
+ dm/host/main.c                   | 12 ++++++++++++
+ dm/ios/tools/build_ipa.sh        |  2 ++
+ dm/tools/mod_apply.py            | 28 +++++++++++++++++++---------
+ dm/tools/tests/test_mod_apply.py | 14 ++++++++++++++
+ scripts/build_ipa_from_nsp.py    |  5 +++++
+ 5 files changed, 52 insertions(+), 9 deletions(-)
+
+diff --git a/dm/host/main.c b/dm/host/main.c
+index 07746bc..9a2ff96 100644
+--- a/dm/host/main.c
++++ b/dm/host/main.c
+@@ -145,6 +145,18 @@ static void host_preload(int argc, char **argv) {
+     // (a game served by DM_PROFILE has no build rows in its file yet). Mario: main sdk
+     if (!n && !strcmp(prof->id, DM_GAME_ID)) n = profile_modules(argv[1], names);
+     if (!n) for (int k = 0; k < prof->nmod; k++) names[n++] = prof->modules[k];
++    // A full-NSO mod may add a module no build row names (mod_apply.py's DM_MODS_ADDED, recorded
++    // in the app's dm/env.txt). It is embedded by gen_embed.py like the profile's own modules.
++    const char *added = getenv("DM_MODS_ADDED");
++    if (added && *added) {
++        char *copy = strdup(added);
++        for (char *name = strtok(copy, " "); name; name = strtok(NULL, " ")) {
++            int seen = 0;
++            for (int k = 0; k < n; k++) seen |= !strcmp(names[k], name);
++            if (!seen && n < argc + DM_PROF_MAX_MOD + 8) names[n++] = name;
++        }
++        LOG("mods: added modules %s", added);
++    }
+     n = dm_exl_mod_modules(names, n, 8);   // prepared code plugins of enabled mods (DM_ROMFS_OVERLAY, Mac only)
+     load_modules(argv[1], names, n);
+     dm_exl_fake_rtld();   // with a mod code plugin among the modules: the stand-in rtld its module walk expects below main (hle_exl.c)
+diff --git a/dm/ios/tools/build_ipa.sh b/dm/ios/tools/build_ipa.sh
+index 656ea5e..81b7a8b 100755
+--- a/dm/ios/tools/build_ipa.sh
++++ b/dm/ios/tools/build_ipa.sh
+@@ -113,6 +113,7 @@ valid_romfs_identity() {
+ check_program() {
+ [ -f "$PATCHED/main.fixups.tsv" ] || die "no rewritten main in $PATCHED (run dm/tools/patch_nso.py first)"
+ MODS=$("${DM_PYTHON:-python3}" "$DM/games/game.py" modules "$GAME" "$PATCHED") || die "game profile $GD: modules"   # main's build row, as the host picks them: a version may lack a module another has
++for f in ${DM_MODS_ADDED:-}; do case " $MODS " in *" $f "*) ;; *) MODS="$MODS $f" ;; esac; done   # full-NSO mods may add a module no build row names
+ for f in $MODS; do [ -f "$PATCHED/$f.patched.bin" ] && [ -f "$PATCHED/$f.fixups.tsv" ] || die "no rewritten module $PATCHED/$f (run dm/tools/patch_nso.py first)"; done
+ SLIM_CHECK=NO
+ if [ "${DM_COPY_ROMFS:-}" = NO ] || [ -n "$FRAMEWORK_ONLY" ]; then SLIM_CHECK=YES
+@@ -248,6 +249,7 @@ LD=$("${DM_PYTHON:-python3}" -c 'import json, sys; print(next((s["default"] for
+ if [ -n "$LD" ] && [ "$LD" != "$DM_LANG" ]; then t "game language: the game has no $DM_LANG; packing $LD, its first"; export DM_LANG=$LD; fi
+ # Diagnostic build: DM_ENV_FILE=file → dm/env.txt in the bundle (main.m sets one environment variable per line at boot)
+ if [ -n "${DM_ENV_FILE:-}" ]; then cp "$DM_ENV_FILE" Gen/dm/env.txt || die "copy DM_ENV_FILE"; t "env: $(grep -v '^#' "$DM_ENV_FILE" | tr '\n' ' ')"; fi
++if [ -n "${DM_MODS_ADDED:-}" ]; then printf 'DM_MODS_ADDED=%s\n' "$DM_MODS_ADDED" >> Gen/dm/env.txt || die "record added mod modules"; fi
+ # The shader libraries go into the archive as DmIOS.app/msl/<folder>, or an NVN game's as the file DmIOS.app/msl/<folder>.img (main.m sets DM_MSL_DIR to msl)
+ if [ "$GFXAPI" = vulkan ]; then MSLDIR=vk; elif [ "$GFXAPI" = gl ]; then MSLDIR=gl; else MSLDIR=b-$V; fi
+ # Shared-font stand-ins, one per type (make_shared_fonts.py, about 7 s: unhinted cuts of STD_FONT, by default macOS's Arial Unicode, which iOS lacks, and the button icons; needs fontTools,
+diff --git a/dm/tools/mod_apply.py b/dm/tools/mod_apply.py
+index fd2ea36..1d5154d 100644
+--- a/dm/tools/mod_apply.py
++++ b/dm/tools/mod_apply.py
+@@ -19,8 +19,10 @@ or a registered cut is refused (its offsets are in <module>.changed.tsv and <mod
+ platform fix would be undone. --allow-conflicts applies it anyway and says so.
+ 
+ Build IDs are checked: a full NSO must be the build of the module it replaces, and a pchtxt's
+-@nsobid- must match. IPS has no build ID in its format; its offsets are checked against the image
+-size and the rewrite's tables instead.
++@nsobid- must match. A full NSO whose name the game does not have is an added module (exlaunch's
++subsdk9, for example): it has no base build to compare, and DM_MODS_ADDED carries it through the
++rewrite, the package and the host's load list. IPS has no build ID in its format; its offsets are
++checked against the image size and the rewrite's tables instead.
+ 
+ The functions are the interface the Windows front end uses (driver.py wraps rewrite() with
+ prepare()/apply()); the command line does the same two steps for a build already made by hand.
+@@ -81,6 +83,7 @@ class Plan:
+     original_exe_dir: Path
+     replacements: dict[str, Path] = field(default_factory=dict)
+     patches: list[Patch] = field(default_factory=list)
++    added: list[str] = field(default_factory=list)   # full NSOs the base game does not have (for example exlaunch's subsdk9)
+ 
+     @property
+     def empty(self):
+@@ -320,11 +323,14 @@ def discover(root, title_id, modules, builds, log=print):
+                 if bid and not builds[module].startswith(bid):
+                     raise ModError(f'{p}: built for {bid.hex()}, but {module} is {builds[module][:len(bid)].hex()}')
+                 m.patches.append(Patch(m.name, p, 'pchtxt', module, recs, bid))
+-            elif suffix == '.nso':
+-                module = _module_for(p.stem, p, modules, builds, None)
+-                m.replacements[module] = p
+-            elif suffix == '' and _is_nso(p):
+-                module = _module_for(name, p, modules, builds, None)
++            elif suffix == '.nso' or (suffix == '' and _is_nso(p)):
++                module = p.stem if suffix == '.nso' else name
++                # A full NSO may add a module the base game does not have (an exlaunch plugin),
++                # not only replace one. A build-ID file name is a patch mistake, not a module name.
++                if module not in modules and len(module) >= 16 and all(c in HEX for c in module.lower()):
++                    _module_for(module, p, modules, builds, None)
++                if len(module) > 10:
++                    raise ModError(f'{p}: module name {module!r} is too long for the embedded image sections (at most 10 characters)')
+                 m.replacements[module] = p
+         if m.replacements or m.patches or m.romfs:
+             mods.append(m)
+@@ -379,11 +385,13 @@ def prepare(exe_dir, mods_folder, title_id, modules, log=print):
+     plan = Plan(root, title_id, mods, list(modules), builds, exe_dir, exe_dir)
+     for m in mods:
+         for module, src in sorted(m.replacements.items()):
+-            want = builds[module]
++            want = builds.get(module)
+             got = nso.load(src.read_bytes(), str(src)).build_id
+-            if got != want:
++            if want is not None and got != want:
+                 raise ModError(f'{src}: {module} is build {want[:0x10].hex()}, the mod replaces {got[:0x10].hex()} '
+                                f'(a full NSO replacement must be the same build)')
++            if module not in plan.replacements and want is None:
++                plan.added.append(module)
+             if module in plan.replacements:
+                 first = next(x for x in mods if plan.replacements[module] in x.replacements.values())
+                 log(f'mods: {m.name} also replaces {module}; {first.name} wins (folder order)')
+@@ -398,6 +406,8 @@ def prepare(exe_dir, mods_folder, title_id, modules, log=print):
+         if not (exe_dir / '.dm_mods_staged').is_file():   # a nested rewrite (NRO capture) already reads a staged folder
+             plan.exe_dir = _stage_exefs(exe_dir, plan.replacements)
+         log(f'mods: {len(plan.replacements)} module(s) replaced: {", ".join(sorted(plan.replacements))}')
++        if plan.added:
++            log(f'mods: {len(plan.added)} module(s) added: {", ".join(plan.added)}')
+     for m in mods:
+         parts = []
+         if m.romfs:
+diff --git a/dm/tools/tests/test_mod_apply.py b/dm/tools/tests/test_mod_apply.py
+index 8e14547..bba7371 100644
+--- a/dm/tools/tests/test_mod_apply.py
++++ b/dm/tools/tests/test_mod_apply.py
+@@ -157,6 +157,20 @@ class Staging(unittest.TestCase):
+             with self.assertRaises(mod_apply.ModError):
+                 mod_apply.prepare(exe, Path(d, 'mods'), '0100ABCD', ['main', 'sdk'], log=lambda *a: None)
+ 
++    def test_prepare_adds_a_full_nso_module_the_game_does_not_have(self):
++        with tempfile.TemporaryDirectory() as d:
++            exe = Path(d, 'v0', 'ExeFS')
++            exe.mkdir(parents=True)
++            (exe / 'main').write_bytes(fake_nso(BID))
++            mods = Path(d, 'BatchCooking', 'exefs')
++            mods.mkdir(parents=True)
++            added = fake_nso(bytes.fromhex('55EA2D8EB3CFA775' + '00' * 24))
++            (mods / 'subsdk9').write_bytes(added)
++            plan = mod_apply.prepare(exe, Path(d, 'BatchCooking'), '0100ABCD', ['main'], log=lambda *a: None)
++            self.assertEqual(plan.added, ['subsdk9'])
++            self.assertEqual((plan.exe_dir / 'subsdk9').read_bytes(), added)
++            self.assertEqual(plan.modules, ['main'])
++
+ 
+ class Applying(unittest.TestCase):
+     def _plan(self, out, patches):
+diff --git a/scripts/build_ipa_from_nsp.py b/scripts/build_ipa_from_nsp.py
+index 69abfcb..8f00d10 100755
+--- a/scripts/build_ipa_from_nsp.py
++++ b/scripts/build_ipa_from_nsp.py
+@@ -2271,6 +2271,11 @@ def rewrite(py, repo, exe_dir, out, env, logs, g, provisional=False, cheat_file=
+     nros = collect_nros(py, repo, rfs.source(exe_dir.parent), nro_dir, env, logs)
+     if provisional: g = provisional_modules(g, exe_dir, nros)
+     mods = g.modules_in(exe_dir)   # a version may lack a module of the profile another version has (game.py build_modules)
++    for added in env.get('DM_MODS_ADDED', '').split():
++        # A full-NSO mod may add a module (exlaunch's subsdk9), which no profile build row names.
++        if added not in mods:
++            if not (exe_dir / added).is_file(): raise BuildError(f'mods: added module {exe_dir / added} is missing')
++            mods.append(added)
+     manifest = nro_dir / 'nro.tsv'
+     src = {m: exe_dir / m for m in mods} | nros
+     names = list(src)
