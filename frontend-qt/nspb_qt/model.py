@@ -3665,6 +3665,19 @@ class Model(QObject):
                             args += ['--romfs-from', str(app_rfs)]
                             break
             elif use_shell_fw:
+                # A shared refresh may have its RomFS only in games/<sanitized name>/: pass it to
+                # the seed preparation as well, rather than failing when the seed lacks its identity.
+                romfs_sources = list(
+                    build_seed_cache.find_romfs_candidates(
+                        tid, out_d, game_name=resolved_game_name, work_dir=work_dir
+                    )
+                )
+                if self._fast_refresh_external_img:
+                    romfs_sources.insert(0, Path(self._fast_refresh_external_img))
+                for r_src in romfs_sources:
+                    if r_src.is_file() and r_src.suffix.lower() == '.img':
+                        args += ['--romfs-from', str(r_src)]
+                        break
                 sf_dir = Path(work_dir, 'shell-framework')
                 if sf_dir.is_dir():
                     for old_fw in sf_dir.glob('DmGame*.framework'):

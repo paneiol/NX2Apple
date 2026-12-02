@@ -1,0 +1,134 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: seedds <seedds@gmail.com>
+Date: Wed, 2 Dec 2026 09:13:46 +0100
+Subject: [PATCH] time: add a live day offset for daily game limits
+
+DM_TIME_OFFSET names a file of signed seconds added to every live user/network clock reader and to clock snapshots, so a game that dates its saves sees the same shifted day as its daily-limit check. Re-read it at most once a second, leave steady time and DM_FIXED_TIME unchanged, and cover +1 day, a changed offset and reset in t_time. clang -fsyntax-only passes for both files with the BOTW profile.
+
+Upstream-Status: pending
+Reason: BOTW's once-per-day amiibo limit: a live user-clock offset from the in-game menu, also reflected in save dates
+Issue: none
+
+---
+ dm/host/hle_time.c     | 30 +++++++++++++++++++++++++++---
+ dm/host/tests/t_time.c | 37 +++++++++++++++++++++++++++++++++++++
+ 2 files changed, 64 insertions(+), 3 deletions(-)
+
+diff --git a/dm/host/hle_time.c b/dm/host/hle_time.c
+index 225e2cd..e313ffe 100644
+--- a/dm/host/hle_time.c
++++ b/dm/host/hle_time.c
+@@ -63,6 +63,29 @@ static int64_t fixed_time(void) {
+                    if (v >= 0) LOG("DM_FIXED_TIME=%lld: the user clock returns a fixed value", (long long)v); }
+     return v;
+ }
++// DM_TIME_OFFSET names a file holding signed seconds to add to the live user clock. The in-game
++// menu writes it, so a day-based game limit can be skipped without restarting. Re-read at most
++// once a second; an empty or missing file is no offset. DM_FIXED_TIME stays exact for comparisons.
++static int64_t time_offset_seconds(void) {
++    static _Atomic int64_t offset, checked_ns;
++    int64_t now = (int64_t)clock_gettime_nsec_np(CLOCK_MONOTONIC);
++    int64_t last = atomic_load_explicit(&checked_ns, memory_order_relaxed);
++    if (now - last >= ns_per_second && atomic_compare_exchange_strong_explicit(&checked_ns, &last, now, memory_order_relaxed, memory_order_relaxed)) {
++        int64_t value = 0;
++        const char *path = getenv("DM_TIME_OFFSET");
++        if (path && *path) {
++            FILE *f = fopen(path, "rb");
++            if (f) {
++                char buf[64], *end; size_t n = fread(buf, 1, sizeof buf - 1, f); fclose(f); buf[n] = 0;
++                long long parsed = strtoll(buf, &end, 0);
++                if (end != buf) value = (int64_t)parsed;
++            }
++        }
++        int64_t old = atomic_exchange_explicit(&offset, value, memory_order_relaxed);
++        if (old != value) LOG("time: user clock offset %+lld s (%s)", (long long)value, value ? "in-game menu" : "real time");
++    }
++    return atomic_load_explicit(&offset, memory_order_relaxed);
++}
+ HLE_FORCE("_ZN2nn4time10InitializeEv", "connect to the time service; clocks come from the host system time instead", Result, h_time_Initialize, void) { return RES_OK; }
+ HLE_FORCE("_ZN2nn4time13IsInitializedEv", "the time service is taken over, always initialized", int, h_time_IsInitialized, void) { return 1; }
+ // Steady clock (seconds since boot + a clock source ID, a 16-byte UUID): the host's monotonic seconds with a fixed source ID. GetSpanBetween runs as is in sdk: it subtracts only when the source IDs match
+@@ -80,7 +103,7 @@ HLE_FORCE("_ZN2nn4time19StandardSteadyClock3nowEv", "steady clock (std::chrono f
+     uint8_t tp[24]; h_time_SteadyNow(tp); int64_t s; memcpy(&s, tp, 8); return s;
+ }
+ HLE_FORCE("_ZN2nn4time23StandardUserSystemClock14GetCurrentTimeEPNS0_9PosixTimeE", "user clock → host time()", Result, h_time_GetCurrentTime, int64_t *out) {
+-    int64_t ft = fixed_time(); *out = ft >= 0 ? ft : time(NULL); return RES_OK;
++    int64_t ft = fixed_time(); *out = ft >= 0 ? ft : time(NULL) + time_offset_seconds(); return RES_OK;
+ }
+ // The adjustable user clock (Animal Crossing: New Horizons 3.0.3, whose days follow it): the SDK keeps it in a MonotonicSystemClock that Adjust sets from the user clock's context, and its
+ // GetCurrentTime reads the time service's shared memory, which the host never maps (an abort in MonotonicSystemClock::GetCurrentTime, sdk+0x4421cc on that build). On the host the user clock
+@@ -101,7 +124,7 @@ HLE_FORCE("_ZN2nn4time26StandardNetworkSystemClock14GetCurrentTimeEPNS0_9PosixTi
+ static int h_time_timespec(int64_t *ts) {
+     int64_t ft = fixed_time();
+     if (ft >= 0) { ts[0] = ft; ts[1] = 0; return 0; }
+-    struct timespec t; clock_gettime(CLOCK_REALTIME, &t); ts[0] = t.tv_sec; ts[1] = t.tv_nsec; return 0;
++    struct timespec t; clock_gettime(CLOCK_REALTIME, &t); ts[0] = t.tv_sec + time_offset_seconds(); ts[1] = t.tv_nsec; return 0;
+ }
+ HLE_FORCE("_ZN2nn4time41GetStandardUserSystemClockCurrentTimespecEP8timespec", "C library real-time clock from the user clock → host real time", int, h_time_StdTimespec, int64_t *ts) { return h_time_timespec(ts); }
+ HLE_FORCE("_ZN2nn4time43GetAdjustableUserSystemClockCurrentTimespecEP8timespec", "C library real-time clock from the adjustable user clock → host real time", int, h_time_AdjTimespec, int64_t *ts) { return h_time_timespec(ts); }
+@@ -129,6 +152,7 @@ static TimeSample read_clock_context(uint8_t *out, int64_t fixed) {
+     static int made;
+     pthread_mutex_lock(&mu);
+     TimeSample sample = sample_clocks();
++    if (fixed < 0) sample.wall_ns += time_offset_seconds() * ns_per_second;
+     int64_t delta_ns = sample.wall_ns - sample.steady_ns;
+     int64_t steady = sample.steady_ns / ns_per_second;
+     int64_t off = fixed >= 0 ? fixed - steady :
+@@ -153,7 +177,7 @@ HLE_FORCE("_ZN2nn4time23StandardUserSystemClock21GetSystemClockContextEPNS0_18Sy
+     return RES_OK;
+ }
+ HLE_FORCE("_ZN2nn4time23StandardUserSystemClock3nowEv", "user clock → host time()", int64_t, h_time_now, void) {
+-    int64_t ft = fixed_time(); return ft >= 0 ? ft : time(NULL); }
++    int64_t ft = fixed_time(); return ft >= 0 ? ft : time(NULL) + time_offset_seconds(); }
+ HLE_FORCE("_ZN2nn4time23StandardUserSystemClock9to_time_tERKNSt3__16chrono10time_pointINS0_17SystemClockTraitsENS3_8durationIlNS2_5ratioILl1ELl1EEEEEEE",
+           "the SDK implementation pairs with now(), taken over with it", int64_t, h_time_to_time_t, const int64_t *tp) { return *tp; }
+ // The network clock's now(), as the user clock's: the SDK's never calls GetCurrentTime, it reads the time service once its own initialized flag is set, which the host's Initialize
+diff --git a/dm/host/tests/t_time.c b/dm/host/tests/t_time.c
+index 35f5a74..3e655f1 100644
+--- a/dm/host/tests/t_time.c
++++ b/dm/host/tests/t_time.c
+@@ -105,7 +105,44 @@ static void check_sample_phase(uint64_t phase) {
+     CHECK(!(result & 8), "a backwards wall-clock adjustment beyond the threshold is reported");
+     CHECK(!(result & 16), "elapsed time with suspended guest ticks does not change the user clock");
+ }
++// The in-game day offset is process-global and cached for a second. A child keeps that state out of
++// the fixed-clock checks below; the file is changed only after the mocked steady clock advances.
++static void check_live_offset(void) {
++    pid_t pid = fork();
++    if (pid == 0) {
++        unsetenv("DM_FIXED_TIME");
++        test_wall_ns = 1700000000ull * 1000000000ull;
++        test_steady_ns = 300000000000000ull;
++        char path[512]; const char *tmp = getenv("TMPDIR");
++        snprintf(path, sizeof path, "%s/t_time_offset.%d", tmp && *tmp ? tmp : "/tmp", (int)getpid());
++        FILE *f = fopen(path, "wb"); fputs("86400\n", f); fclose(f);
++        setenv("DM_TIME_OFFSET", path, 1);
++        int64_t now = 0, ts[2] = {0}; uint8_t snap[0xd0];
++        h_time_GetCurrentTime(&now);
++        int plus = now == 1700086400 && h_time_now() == 1700086400;
++        h_time_timespec(ts);
++        h_time_Snapshot(snap);
++        plus &= ts[0] == 1700086400 && get64(snap, 0x40) == 1700086400;
++        f = fopen(path, "wb"); fputs("-3600\n", f); fclose(f);
++        test_steady_ns += 2000000000ull;
++        h_time_GetCurrentTime(&now);
++        int minus = now == 1699996400 && h_time_now() == 1699996400;
++        f = fopen(path, "wb"); fclose(f);
++        test_steady_ns += 2000000000ull;
++        h_time_GetCurrentTime(&now);
++        int reset = now == 1700000000;
++        unlink(path); unsetenv("DM_TIME_OFFSET");
++        _exit((!plus) | ((!minus) << 1) | ((!reset) << 2));
++    }
++    int status;
++    int result = pid > 0 && waitpid(pid, &status, 0) == pid && WIFEXITED(status) ? WEXITSTATUS(status) : 7;
++    CHECK(!(result & 1), "the live day offset reaches the user, C and snapshot clocks");
++    CHECK(!(result & 2), "the offset file is re-read after a second");
++    CHECK(!(result & 4), "an empty offset file restores real time");
++}
++
+ int main(void) {
++    check_live_offset();
+     check_sample_phase(250000000ull);
+     check_sample_phase(750000000ull);
+     Result (*snap)(uint8_t *) = hook("_ZN2nn4time13ClockSnapshot29CreateWithStandardSystemClockEPS1_");

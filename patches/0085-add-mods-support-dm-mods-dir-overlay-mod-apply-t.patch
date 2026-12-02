@@ -1,0 +1,1037 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: paneiol <pane1029384756@gmail.com>
+Date: Mon, 23 Nov 2026 08:58:50 +0100
+Subject: [PATCH] Add mods support: DM_MODS_DIR overlay, mod_apply tool, iOS
+ mods folder
+
+Upstream-Status: pending
+Reason: Mods support: DM_MODS_DIR RomFS overlay, mod_apply code mod tool, iOS mods folder, Windows front-end mods row
+Issue: none
+
+A RomFS mod needs no rebuild: the rom mount layers it over the game's RomFS at run time. DM_MODS_DIR lists the folders that hold mods (colon-separated); every subfolder is one mod, whose romfs/ is its overlay root when it has one, and the mod folder itself when it holds data. A code-only mod (exefs/ only) adds nothing at run time and is not scanned. Names sort, so the order is stable, and the explicit DM_ROMFS_OVERLAY roots come first and win over the mods. The iOS app sets DM_MODS_DIR to Documents/mods/<title ID> and, when the build carries mods, <App>/mods/<title ID> after it.
+
+The scratch paths are on the heap (4096 bytes each): the mount take-overs run on the game's own stack, which can be as small as 8 KB, and mount_ex writes rom_overlay_env() straight into the mount's overlay buffer instead of a 4 KB temporary.
+
+dm/tools/mod_apply.py applies code mods before the rewrite: a replaced module is staged for patch_nso.py, and .ips/.pchtxt patches are applied to the rewritten module. A build ID mismatch, or a patch that touches a registered cut or a rewrite site, is refused (DM_MODS_ALLOW_CONFLICTS=1 applies it anyway and logs it). The iOS app also creates Documents/mods and keeps it out of device backups.
+---
+ dm/host/hle_fs.c                 | 111 +++++-
+ dm/host/tests/t_fs.c             |  33 ++
+ dm/ios/Sources/main.m            |  17 +-
+ dm/tools/mod_apply.py            | 589 +++++++++++++++++++++++++++++++
+ dm/tools/tests/test_mod_apply.py | 165 +++++++++
+ docs/frontends.md                |  10 +
+ 6 files changed, 917 insertions(+), 8 deletions(-)
+ create mode 100644 dm/tools/mod_apply.py
+ create mode 100644 dm/tools/tests/test_mod_apply.py
+
+diff --git a/dm/host/hle_fs.c b/dm/host/hle_fs.c
+index 96eac14..1ea2d8b 100644
+--- a/dm/host/hle_fs.c
++++ b/dm/host/hle_fs.c
+@@ -13,6 +13,7 @@
+ #include <fcntl.h>
+ #include <sys/stat.h>
+ #include <unistd.h>
++#include <strings.h>
+ #include <stdio.h>
+ #include <stdatomic.h>
+ #include <sys/clonefile.h>
+@@ -211,6 +212,108 @@ static int img_path(const char *p, int *mi, int64_t *k) {
+     return 0;
+ }
+ static void save_old_names(const char *from, const char *to);
++// ---- Mods: DM_MODS_DIR ----
++// The folders that hold mods, colon-separated (the iOS app's Documents/mods/<title ID>, then the app's own). Every
++// subfolder is one mod: its romfs/ is the overlay root when it has one, else the mod folder itself when it holds data
++// (a code-only mod adds nothing at run time). A folder that is one mod itself (it has romfs/) is taken as one too.
++// Names are sorted, so the order is stable; the explicit DM_ROMFS_OVERLAY roots come first and win over the mods, and
++// among the mods the first root with a path wins. The scratch paths are on the heap: the mount take-overs run on the
++// game's own stack, which can be as small as 8 KB.
++static int overlay_add(char *out, size_t n, const char *root) {
++    size_t len = strlen(out), rl = strlen(root);
++    if (len + (len ? 1 : 0) + rl + 1 > n) { errno = ENAMETOOLONG; return 0; }
++    if (len) out[len++] = ':';
++    memcpy(out + len, root, rl + 1);
++    return 1;
++}
++static int mod_name_cmp(const void *a, const void *b) { return strcmp(*(const char *const *)a, *(const char *const *)b); }
++static int has_subdir(const char *root, const char *name, char *p, size_t pn) {
++    struct stat st;
++    snprintf(p, pn, "%s/%s", root, name);
++    return !stat(p, &st) && S_ISDIR(st.st_mode);
++}
++// A mod folder without romfs/ is its own overlay root when it holds data (anything but the code folders and a
++// README). A code-only mod has nothing to layer, and its exefs/ must not show up under rom:/.
++static int mod_has_data(const char *mod, char *p, size_t pn) {
++    DIR *d = opendir(mod);
++    if (!d) return 0;
++    int data = 0; struct dirent *e; struct stat st;
++    while (!data && (e = readdir(d))) {
++        if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..") || e->d_name[0] == '.') continue;
++        if (!strcasecmp(e->d_name, "exefs") || !strcasecmp(e->d_name, "exefs_patches") ||
++            !strcasecmp(e->d_name, "contents")) continue;
++        snprintf(p, pn, "%s/%s", mod, e->d_name);
++        if (stat(p, &st) || !S_ISREG(st.st_mode)) { data = 1; break; }
++        const char *dot = strrchr(e->d_name, '.');
++        if (dot && (!strcasecmp(dot, ".txt") || !strcasecmp(dot, ".md") || !strcasecmp(dot, ".json") ||
++                    !strcasecmp(dot, ".toml") || !strcasecmp(dot, ".ini"))) continue;
++        data = 1;
++    }
++    closedir(d);
++    return data;
++}
++static void add_mods_to_overlay(char *out, size_t n) {
++    const char *dirs = getenv("DM_MODS_DIR");
++    if (!dirs || !*dirs) return;
++    char *copy = strdup(dirs), *mod = malloc(4096), *tmp = malloc(4096);
++    if (!copy || !mod || !tmp) { free(copy); free(mod); free(tmp); return; }
++    int full = 0;
++    char *save = NULL;
++    for (char *root = strtok_r(copy, ":", &save); root && !full; root = strtok_r(NULL, ":", &save)) {
++        struct stat st;
++        snprintf(tmp, 4096, "%s/romfs", root);
++        if (!stat(tmp, &st) && S_ISDIR(st.st_mode)) {   // the root is one mod itself: no subfolders to scan
++            if (!overlay_add(out, n, tmp)) full = 1;
++            continue;
++        }
++        // the root is one mod with code (exefs/…): its data layers flat, and its exefs/ must not be scanned as a
++        // mod of its own; contents/ is the Atmosphère level above the title, not a mods folder
++        if (has_subdir(root, "exefs", tmp, 4096) || has_subdir(root, "ExeFS", tmp, 4096) ||
++            has_subdir(root, "exefs_patches", tmp, 4096) || has_subdir(root, "ExeFS_patches", tmp, 4096) ||
++            has_subdir(root, "contents", tmp, 4096)) {
++            if (mod_has_data(root, tmp, 4096) && !overlay_add(out, n, root)) full = 1;
++            continue;
++        }
++        DIR *d = opendir(root);
++        if (!d) { LOG("mods: %s cannot be opened (errno=%d)", root, errno); continue; }
++        char **names = NULL; size_t nn = 0, cap = 0; struct dirent *e;
++        while ((e = readdir(d))) {
++            if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..") || e->d_name[0] == '.') continue;
++            snprintf(tmp, 4096, "%s/%s", root, e->d_name);
++            if (stat(tmp, &st) || !S_ISDIR(st.st_mode)) continue;
++            if (nn == cap) {
++                char **q = realloc(names, (cap = cap ? cap * 2 : 8) * sizeof *q);
++                if (!q) break;
++                names = q;
++            }
++            if (!(names[nn] = strdup(e->d_name))) break;
++            nn++;
++        }
++        closedir(d);
++        if (nn) qsort(names, nn, sizeof *names, mod_name_cmp);
++        for (size_t i = 0; i < nn; i++) {
++            snprintf(mod, 4096, "%s/%s", root, names[i]);
++            snprintf(tmp, 4096, "%s/romfs", mod);
++            const char *use = NULL;
++            if (!stat(tmp, &st) && S_ISDIR(st.st_mode)) use = tmp;
++            else if (mod_has_data(mod, tmp, 4096)) use = mod;
++            int ok = use ? overlay_add(out, n, use) : 1;
++            free(names[i]);
++            if (!ok) { for (size_t j = i + 1; j < nn; j++) free(names[j]); full = 1; break; }
++        }
++        free(names);
++    }
++    if (full) LOG("[RED] mods: DM_MODS_DIR names more roots than the overlay list holds; the rest are ignored");
++    free(copy); free(mod); free(tmp);
++}
++// The rom mount's overlay: the explicit DM_ROMFS_OVERLAY roots first, then the mods folders'.
++static void rom_overlay_env(char *out, size_t n) {
++    out[0] = 0;
++    const char *explicit = getenv("DM_ROMFS_OVERLAY");
++    if (explicit) strlcpy(out, explicit, n);
++    add_mods_to_overlay(out, n);
++}
++
+ static Result mount_impl(const char *name, const char *dir, int ro, int txn, int releasable, int immutable) {
+     pthread_once(&g_txn_lock_once, txn_locks_init);
+     PATH_LOCK(); pthread_mutex_lock(&g_lock);
+@@ -246,8 +349,7 @@ static Result mount_impl(const char *name, const char *dir, int ro, int txn, int
+     mount_t *m = &g_mnt[slot];
+     strlcpy(m->name, name, sizeof m->name);
+     m->ro = ro; m->immutable = immutable; m->releasable = releasable; m->released = 0; m->overlay[0] = 0;
+-    const char *overlay = !strcmp(name, "rom") ? getenv("DM_ROMFS_OVERLAY") : NULL;
+-    if (overlay) strlcpy(m->overlay, overlay, sizeof m->overlay);
++    if (!strcmp(name, "rom")) rom_overlay_env(m->overlay, sizeof m->overlay);
+     // The transaction directory cannot be set up (leftovers cannot be cleared / clone failed, which really happens on a full disk): do not exit; mount the committed directory read-only -- saves still read, every write fails, commits are no-ops, the committed version is untouched, and the front end is told
+     // (each of these three failures used to call die: with the phone's storage full the game exited as soon as it mounted its saves)
+     int txn_err = 0;
+@@ -605,11 +707,10 @@ HLE_FORCE("_ZN2nn2fs22QueryMountRomCacheSizeEPm", "fsp-srv; rom reads the host d
+ HLE_FORCE("_ZN2nn2fs8MountRomEPKcPvm", "fsp-srv; rom → host RomFS directory", Result, h_fs_MountRom, const char *name, void *cache, size_t sz) { dm_thread_service_request();
+     (void)cache; (void)sz; char b[1024];
+     Result r = mount(name, envdir("DM_ROMFS", "romfs", b, sizeof b), 1);
+-    const char *overlay = getenv("DM_ROMFS_OVERLAY");
+-    if (r == RES_OK && overlay) {
++    if (r == RES_OK) {
+         PATH_LOCK();
+         for (int i = 0; i < g_nmnt; i++) if (mnt_named(&g_mnt[i], name)) {
+-            strlcpy(g_mnt[i].overlay, overlay, sizeof g_mnt[i].overlay); break;
++            rom_overlay_env(g_mnt[i].overlay, sizeof g_mnt[i].overlay); break;
+         }
+     }
+     return r;
+diff --git a/dm/host/tests/t_fs.c b/dm/host/tests/t_fs.c
+index 10a5205..8ddec83 100644
+--- a/dm/host/tests/t_fs.c
++++ b/dm/host/tests/t_fs.c
+@@ -446,6 +446,39 @@ int main(void) {
+             CHECK(h_fs_MountRomIdx("content2", other, NULL, 0) == RES_OK && read_fs("content2:/data/a", got, sizeof got) && !strcmp(got, "hello"), "DM_ROMFS_PROGRAMS names the folder (the iOS app's, when its RomFS is in Documents)");
+             unsetenv("DM_ROMFS_PROGRAMS"); g_nmnt = 0;
+         }
++        printf("Mods folder (DM_MODS_DIR)\n");   // each subfolder is a mod: romfs/ is its root when it has one, else the folder itself; names sorted
++        {   char mods[1100], mods2[1100], d[1300];
++            snprintf(mods, sizeof mods, "%s/mods", root); snprintf(mods2, sizeof mods2, "%s/mods2", root);
++            mkdir(mods, 0755); mkdir(mods2, 0755);
++            // 20_b is created before 10_a: the sort, not the directory order, must put 10_a first
++            snprintf(d, sizeof d, "%s/20_b", mods); mkdir(d, 0755); snprintf(d, sizeof d, "%s/20_b/data", mods); mkdir(d, 0755);
++            snprintf(d, sizeof d, "%s/10_a", mods); mkdir(d, 0755); snprintf(d, sizeof d, "%s/10_a/romfs", mods); mkdir(d, 0755); snprintf(d, sizeof d, "%s/10_a/romfs/data", mods); mkdir(d, 0755);
++            snprintf(d, sizeof d, "%s/single", mods); mkdir(d, 0755); snprintf(d, sizeof d, "%s/single/romfs", mods); mkdir(d, 0755); snprintf(d, sizeof d, "%s/single/romfs/data", mods); mkdir(d, 0755);
++            snprintf(fn, sizeof fn, "%s/20_b/data/same", mods); put(fn, "mod-b"); snprintf(fn, sizeof fn, "%s/20_b/data/bonly", mods); put(fn, "from-b");
++            snprintf(fn, sizeof fn, "%s/10_a/romfs/data/same", mods); put(fn, "mod-a"); snprintf(fn, sizeof fn, "%s/10_a/romfs/data/aonly", mods); put(fn, "from-a");
++            snprintf(fn, sizeof fn, "%s/single/romfs/data/singleonly", mods); put(fn, "from-single");
++            snprintf(d, sizeof d, "%s/30_c", mods); mkdir(d, 0755); snprintf(d, sizeof d, "%s/30_c/exefs", mods); mkdir(d, 0755);
++            snprintf(fn, sizeof fn, "%s/30_c/exefs/main", mods); put(fn, "code-only");
++            snprintf(d, sizeof d, "%s/10_a", mods2); mkdir(d, 0755); snprintf(d, sizeof d, "%s/10_a/romfs", mods2); mkdir(d, 0755); snprintf(d, sizeof d, "%s/10_a/romfs/data", mods2); mkdir(d, 0755);
++            snprintf(fn, sizeof fn, "%s/10_a/romfs/data/same", mods2); put(fn, "second-root");
++            setenv("DM_ROMFS", rom, 1); setenv("DM_ROMFS_OVERLAY", overlay, 1); setenv("DM_MODS_DIR", mods, 1);
++            CHECK(h_fs_MountRom("rom", NULL, 0) == RES_OK, "mount RomFS with a mods folder");
++            CHECK(read_fs("rom:/data/same", got, sizeof got) && !strcmp(got, "overlay"), "an explicit DM_ROMFS_OVERLAY root still wins over the mods");
++            CHECK(read_fs("rom:/data/aonly", got, sizeof got) && !strcmp(got, "from-a") && read_fs("rom:/data/bonly", got, sizeof got) && !strcmp(got, "from-b"),
++                  "a mod's romfs/ and a mod folder's own files both layer over RomFS");
++            CHECK(read_fs("rom:/data/singleonly", got, sizeof got) && !strcmp(got, "from-single"), "a folder that is one mod itself (it has romfs/) is taken as one");
++            CHECK(read_fs("rom:/data/base", got, sizeof got) && !strcmp(got, "only-base"), "the base still answers where no mod has the file");
++            CHECK(!read_fs("rom:/exefs/main", got, sizeof got), "a code-only mod (exefs/ only) is no overlay root: its exefs/ does not appear under rom:/");
++            g_nmnt = 0; unsetenv("DM_ROMFS_OVERLAY");
++            CHECK(h_fs_MountRom("rom", NULL, 0) == RES_OK && read_fs("rom:/data/same", got, sizeof got) && !strcmp(got, "mod-a"),
++                  "mods sort by folder name: 10_a wins over 20_b whatever order they were made in");
++            char cwd[1200]; int have_cwd = getcwd(cwd, sizeof cwd) != NULL;
++            g_nmnt = 0; setenv("DM_MODS_DIR", "mods2:mods", 1);   // the second root is relative, so mount from its parent
++            CHECK(chdir(root) == 0 && h_fs_MountRom("rom", NULL, 0) == RES_OK && read_fs("rom:/data/same", got, sizeof got) && !strcmp(got, "second-root"),
++                  "DM_MODS_DIR takes several roots, and the first root with a path wins");
++            if (have_cwd) chdir(cwd);
++            g_nmnt = 0; unsetenv("DM_MODS_DIR");
++        }
+         snprintf(fn, sizeof fn, "%s/2.img", root); CHECK(!link(ip, fn), "stage a DLC image"); setenv("DM_AOC_DIR", root, 1);
+         size_t cache = 0;
+         CHECK(h_fs_QueryAocCache(&cache, 2) == RES_OK && cache == 176, "DLC image reports Horizon table size (176, got %zu)", cache);
+diff --git a/dm/ios/Sources/main.m b/dm/ios/Sources/main.m
+index c54c2a7..3a9b15e 100644
+--- a/dm/ios/Sources/main.m
++++ b/dm/ios/Sources/main.m
+@@ -232,9 +232,9 @@ static int boot_env(void) {
+     NSFileManager *fm = NSFileManager.defaultManager;
+     NSString *doc = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES)[0];
+     NSString *res = NSBundle.mainBundle.resourcePath;
+-    for (NSString *d in @[@"save", @"temp"]) [fm createDirectoryAtPath:[doc stringByAppendingPathComponent:d] withIntermediateDirectories:YES attributes:nil error:nil];
+-    // Keep game files, scratch data and local save-backups out of device backups (Documents is backed up by default; a RomFS is many GB and APFS clones inside save-backups upload un-deduplicated). Live saves, logs and the pipeline list stay in the backup
+-    for (NSString *d in [@[@"romfs", @"aoc", @"temp", @"save-backups"] arrayByAddingObjectsFromArray:[romfs_document_images(doc) valueForKey:@"lastPathComponent"]]) {
++    for (NSString *d in @[@"save", @"temp", @"mods"]) [fm createDirectoryAtPath:[doc stringByAppendingPathComponent:d] withIntermediateDirectories:YES attributes:nil error:nil];
++    // Keep game files, scratch data, mods and local save-backups out of device backups (Documents is backed up by default; a RomFS is many GB and APFS clones inside save-backups upload un-deduplicated). Live saves, logs and the pipeline list stay in the backup
++    for (NSString *d in [@[@"romfs", @"aoc", @"temp", @"mods", @"save-backups"] arrayByAddingObjectsFromArray:[romfs_document_images(doc) valueForKey:@"lastPathComponent"]]) {
+         NSURL *u = [NSURL fileURLWithPath:[doc stringByAppendingPathComponent:d]]; NSError *e = nil;
+         if ([fm fileExistsAtPath:u.path] && ![u setResourceValue:@YES forKey:NSURLIsExcludedFromBackupKey error:&e]) fprintf(stderr, "boot: %s could not be excluded from backup: %s\n", d.UTF8String, e.localizedDescription.UTF8String);
+     }
+@@ -334,6 +334,17 @@ static int boot_env(void) {
+     // Cheats (dm/host/hle_cheats.c, docs/frontends.md "Cheats"): a front end copies the game's cheat files to Documents/games/<id>/cheats, next to its saves. The host never creates the folder and an explicit DM_CHEATS (an env file) wins.
+     setenv("DM_CHEATS", [gdir stringByAppendingPathComponent:@"cheats"].fileSystemRepresentation, 0);
+     aoc_locate();   // add-on content: Documents/aoc, else <App>/aoc; an empty Documents/aoc explicitly selects no DLC
++    // Mods (dm/host/hle_fs.c, DM_MODS_DIR): Documents/mods/<title ID>/<mod>/romfs (or the mod folder's own files) is
++    // layered over RomFS when the game mounts it. The title folder is created here so it appears in the Files app. A
++    // build that carries code mods also packs its RomFS part into <App>/mods/<title ID>, which comes second.
++    NSString *title = [NSString stringWithUTF8String:dm_profile()->id];
++    NSString *mods_doc = [[doc stringByAppendingPathComponent:@"mods"] stringByAppendingPathComponent:title];
++    [fm createDirectoryAtPath:mods_doc withIntermediateDirectories:YES attributes:nil error:nil];
++    NSString *mods_app = [[res stringByAppendingPathComponent:@"mods"] stringByAppendingPathComponent:title];
++    BOOL app_mods = [fm fileExistsAtPath:mods_app isDirectory:NULL];
++    NSString *mods_env = app_mods ? [mods_doc stringByAppendingFormat:@":%@", mods_app] : mods_doc;
++    setenv("DM_MODS_DIR", mods_env.fileSystemRepresentation, 0);   // an env file's own DM_MODS_DIR wins
++    fprintf(stderr, "boot: mods folder %s%s\n", mods_doc.fileSystemRepresentation, app_mods ? " (and the app's own mods)" : "");
+     NSString *pso = [res stringByAppendingPathComponent:@"pso"];   // the pipeline archive made offline (build_ipa.sh, dm/gfx/tools/pso_offline.py): the shader pairs' bases, which the device then does not build
+     if ([fm fileExistsAtPath:pso]) setenv("DM_PSO_BUNDLE", pso.fileSystemRepresentation, 0);
+     chdir(doc.fileSystemRepresentation);
+diff --git a/dm/tools/mod_apply.py b/dm/tools/mod_apply.py
+new file mode 100644
+index 0000000..86be63d
+--- /dev/null
++++ b/dm/tools/mod_apply.py
+@@ -0,0 +1,589 @@
++#!/usr/bin/env python3
++"""Apply a game's mods to a rewritten module folder.
++
++Usage: mod_apply.py <mods folder> <ExeFS dir> <patched dir> [--title <title ID>] [--allow-conflicts] [--dry-run]
++
++A mods folder holds one subfolder per mod (the iOS app's Documents/mods/<title ID>). A mod may carry:
++  · romfs/ (or loose files): data the host layers over RomFS at run time; this tool only lists it,
++  · exefs/<module> (a full NSO) or <module>.nso: a replaced module,
++  · exefs/<module>.ips, exefs/<module>.pchtxt, or <build ID>.ips: a patch of a module.
++Atmosphère's exefs_patches/<name>/<build ID>.ips and a mod's contents/<title ID>/ level are accepted too.
++
++A full replacement is staged beside the ExeFS folder (so exe_dir.parent still holds the RomFS the NRO
++collection reads) and the rewrite runs on it. IPS/pchtxt patches are applied to <module>.patched.bin
++after the rewrite, at offsets into the module's memory image (text at 0), which is what pchtxt offsets
++are and what an uncompressed NSO's file offsets are. The pristine rewrite is kept as
++<module>.patched.bin.base: every run restores it first, so a build applies each mod exactly once and a
++mod removed from the folder leaves no trace. A patch that would overwrite a word the rewriter changed
++or a registered cut is refused (its offsets are in <module>.changed.tsv and <module>.cuts.tsv): the
++platform fix would be undone. --allow-conflicts applies it anyway and says so.
++
++Build IDs are checked: a full NSO must be the build of the module it replaces, and a pchtxt's
++@nsobid- must match. IPS has no build ID in its format; its offsets are checked against the image
++size and the rewrite's tables instead.
++
++The functions are the interface the Windows front end uses (driver.py wraps rewrite() with
++prepare()/apply()); the command line does the same two steps for a build already made by hand.
++"""
++from __future__ import annotations
++
++import argparse
++import os
++import shutil
++import sys
++from dataclasses import dataclass, field
++from pathlib import Path
++
++sys.path.insert(0, str(Path(__file__).resolve().parent))
++import nso
++
++MODULE_DIR_NAMES = ('exefs', 'ExeFS')
++PATCH_DIR_NAMES = ('exefs_patches', 'ExeFS_patches')
++HEX = set('0123456789abcdefABCDEF')
++
++
++class ModError(Exception):
++    """A mod that cannot be applied; the message says which file and why."""
++
++
++@dataclass
++class Patch:
++    mod: str
++    path: Path
++    kind: str                     # 'ips' or 'pchtxt'
++    module: str
++    records: list[tuple[int, bytes]]
++    build_id: bytes | None = None  # pchtxt's @nsobid-, when it has one
++
++    @property
++    def length(self):
++        return sum(len(d) for _, d in self.records)
++
++
++@dataclass
++class Mod:
++    name: str
++    folder: Path
++    content: Path                 # folder, or its contents/<title ID> level
++    romfs: Path | None
++    replacements: dict[str, Path] = field(default_factory=dict)
++    patches: list[Patch] = field(default_factory=list)
++
++
++@dataclass
++class Plan:
++    root: Path | None             # the game's mods folder (root/<title ID> resolved), None when unset
++    title_id: str
++    mods: list[Mod]
++    modules: list[str]
++    builds: dict[str, bytes]
++    exe_dir: Path                 # the folder the rewrite must read (staged when a module is replaced)
++    original_exe_dir: Path
++    replacements: dict[str, Path] = field(default_factory=dict)
++    patches: list[Patch] = field(default_factory=list)
++
++    @property
++    def empty(self):
++        return not self.replacements and not self.patches
++
++    def files(self):
++        """Every mod file that changes the rewrite or the image, for a stage's cache key"""
++        out = []
++        for p in self.replacements.values():
++            out.append(p)
++        for p in self.patches:
++            out.append(p.path)
++        return out
++
++    def romfs_dirs(self):
++        """(mod name, RomFS root) for the RomFS part of every mod, for the app build to bundle"""
++        return [(m.name, m.romfs) for m in self.mods if m.romfs is not None]
++
++
++# --------------------------------------------------------------------------------------------- discovery
++
++def resolve_root(folder, title_id):
++    """The folder that holds one subfolder per mod: <folder>/<title ID>, <folder>/contents/<title ID>,
++    or folder itself when it already is the game's mods folder."""
++    root = Path(folder)
++    if not root.is_dir():
++        return None
++    for cand in (root / title_id, root / 'contents' / title_id):
++        if cand.is_dir():
++            return cand
++    return root
++
++
++def _content_root(mod, title_id):
++    """A mod's contents/<title ID>/ level when it has one (an Atmosphère package), else the mod"""
++    if title_id:
++        c = mod / 'contents' / title_id
++        if c.is_dir():
++            return c
++    c = mod / 'contents'
++    if c.is_dir():
++        subs = [d for d in sorted(c.iterdir()) if d.is_dir()]
++        if len(subs) == 1:
++            return subs[0]
++    return mod
++
++
++def _is_mod_folder(p):
++    """p itself is one mod: it has romfs/, an exefs/, or an Atmosphère contents/ level (so a mods folder
++    picked one level too deep still works)"""
++    return any((p / n).is_dir() for n in ('romfs', 'contents') + MODULE_DIR_NAMES + PATCH_DIR_NAMES)
++
++
++def _mod_dirs(root):
++    """The mod folders below a mods root, in the host's order; the root itself when it is one mod."""
++    if root is None:
++        return []
++    if _is_mod_folder(root):
++        return [root]
++    return sorted((d for d in root.iterdir() if d.is_dir() and not d.name.startswith('.')),
++                  key=lambda d: d.name)
++
++
++def _romfs_root(content):
++    r = content / 'romfs'
++    if r.is_dir():
++        return r
++    # no romfs/: the mod folder itself is the overlay root, unless it only holds code
++    skip = set(MODULE_DIR_NAMES) | set(PATCH_DIR_NAMES) | {'contents'}
++    for e in content.iterdir():
++        if e.name in skip or e.name.startswith('.'):
++            continue
++        if e.is_file() and e.suffix.lower() in ('.txt', '.md', '.json', '.toml', '.ini'):
++            continue
++        return content
++    return None
++
++
++def romfs_mods(root, title_id, log=print):
++    """[(mod name, RomFS root, flat)] of every mod's data part, without reading its code.
++    flat is True when the mod folder itself is the root (no romfs/ level)."""
++    out = []
++    for mod_dir in _mod_dirs(root):
++        content = _content_root(mod_dir, title_id)
++        r = _romfs_root(content)
++        if r is not None:
++            out.append((mod_dir.name, r, r == content))
++    return out
++
++
++def _is_nso(p):
++    with open(p, 'rb') as f:
++        return f.read(4) == b'NSO0'
++
++
++def _candidate_files(content):
++    """Files of a mod that can be a module or a patch: its exefs folders, its exefs_patches folders,
++    and the files directly under the mod (a flat package)."""
++    seen, out = set(), []
++    dirs = []
++    for n in MODULE_DIR_NAMES + PATCH_DIR_NAMES:
++        d = content / n
++        # On case-insensitive APFS, exefs/ and ExeFS/ (and the patch spellings) name the same directory. Path.resolve()
++        # keeps the spelling on POSIX, so file-level path dedup would scan every patch twice and apply it twice.
++        if d.is_dir() and not any(d.samefile(other) for other in dirs):
++            dirs.append(d)
++    for d in dirs:
++        for p in sorted(d.rglob('*')):
++            if p.is_file() and p.resolve() not in seen:
++                seen.add(p.resolve())
++                out.append(p)
++    for p in sorted(content.iterdir()):
++        if p.is_file() and p.resolve() not in seen:
++            seen.add(p.resolve())
++            out.append(p)
++    return out
++
++
++def parse_ips(path):
++    """[(offset, bytes)] of an IPS or IPS32 file (the RLE record expanded)"""
++    d = Path(path).read_bytes()
++    if d[:5] == b'IPS32':
++        i, width, end = 5, 4, (b'EEOF', b'EOF')
++    elif d[:5] == b'PATCH':
++        i, width, end = 5, 3, (b'EOF', b'EEOF')
++    else:
++        raise ModError(f'{path}: not an IPS or IPS32 file')
++    recs = []
++    while i < len(d):
++        if any(d[i:i + len(e)] == e for e in end):
++            return recs
++        if i + width + 2 > len(d):
++            raise ModError(f'{path}: the IPS record at {i:#x} is cut short')
++        off = int.from_bytes(d[i:i + width], 'big')
++        size = int.from_bytes(d[i + width:i + width + 2], 'big')
++        i += width + 2
++        if size == 0:
++            if i + 3 > len(d):
++                raise ModError(f'{path}: the IPS RLE record at {i:#x} is cut short')
++            count = int.from_bytes(d[i:i + 2], 'big')
++            recs.append((off, bytes([d[i + 2]]) * count))
++            i += 3
++        else:
++            if i + size > len(d):
++                raise ModError(f'{path}: the IPS record at {off:#x} names {size} bytes past the end of the file')
++            recs.append((off, d[i:i + size]))
++            i += size
++    raise ModError(f'{path}: no IPS end marker')
++
++
++def parse_pchtxt(path):
++    """(build ID or None, [(offset, bytes)]) of a pchtxt file"""
++    bid, shift, recs = None, 0, []
++    for n, raw in enumerate(Path(path).read_text(encoding='utf-8', errors='replace').splitlines(), 1):
++        line = raw.strip()
++        if not line or line.startswith('//'):
++            continue
++        if line.startswith('@'):
++            low = line.lower()
++            if low.startswith('@nsobid-'):
++                h = line.split('-', 1)[1].strip()
++                try:
++                    bid = bytes.fromhex(h)
++                except ValueError:
++                    raise ModError(f'{path}:{n}: @nsobid- is not hex: {h}') from None
++            elif low.startswith('@flag'):
++                parts = line.split()
++                if len(parts) >= 3 and parts[1].lower() == 'offset_shift':
++                    try:
++                        shift = int(parts[2], 0)
++                    except ValueError:
++                        raise ModError(f'{path}:{n}: offset_shift is not a number: {parts[2]}') from None
++            elif low.startswith('@stop'):
++                break
++            continue
++        parts = line.split()
++        if len(parts) < 2:
++            raise ModError(f'{path}:{n}: expected "offset bytes"')
++        try:
++            off = int(parts[0], 16) + shift
++            data = bytes.fromhex(''.join(parts[1:]))
++        except ValueError:
++            raise ModError(f'{path}:{n}: not an offset and hex bytes: {line}') from None
++        if not data:
++            raise ModError(f'{path}:{n}: no bytes')
++        recs.append((off, data))
++    return bid, recs
++
++
++def _module_for(stem, path, modules, builds, pchtxt_bid):
++    if stem in modules:
++        return stem
++    low = stem.lower()
++    if len(low) >= 16 and all(c in HEX for c in low):
++        want = bytes.fromhex(low)
++        hits = [m for m in modules if builds[m].startswith(want)]
++        if len(hits) == 1:
++            return hits[0]
++        if hits:
++            raise ModError(f'{path}: the build ID names several modules ({", ".join(hits)})')
++    if pchtxt_bid:
++        hits = [m for m in modules if builds[m].startswith(pchtxt_bid)]
++        if len(hits) == 1:
++            return hits[0]
++        if hits:
++            raise ModError(f'{path}: the build ID names several modules ({", ".join(hits)})')
++    if len(modules) == 1:
++        return modules[0]
++    raise ModError(f'{path}: cannot tell which module it patches; name it <module>.ips / <module>.pchtxt '
++                   f'(the game has {", ".join(modules)})')
++
++
++def discover(root, title_id, modules, builds, log=print):
++    """The mods of root/<title ID> (or root), sorted by folder name as the host layers them"""
++    mods = []
++    for mod_dir in _mod_dirs(root):
++        content = _content_root(mod_dir, title_id)
++        m = Mod(mod_dir.name, mod_dir, content, _romfs_root(content))
++        for p in _candidate_files(content):
++            suffix = p.suffix.lower()
++            name = p.name
++            if suffix == '.ips':
++                module = _module_for(p.stem, p, modules, builds, None)
++                recs = parse_ips(p)
++                m.patches.append(Patch(m.name, p, 'ips', module, recs))
++            elif suffix == '.pchtxt':
++                bid, recs = parse_pchtxt(p)
++                module = _module_for(p.stem, p, modules, builds, bid)
++                if bid and not builds[module].startswith(bid):
++                    raise ModError(f'{p}: built for {bid.hex()}, but {module} is {builds[module][:len(bid)].hex()}')
++                m.patches.append(Patch(m.name, p, 'pchtxt', module, recs, bid))
++            elif suffix == '.nso':
++                module = _module_for(p.stem, p, modules, builds, None)
++                m.replacements[module] = p
++            elif suffix == '' and _is_nso(p):
++                module = _module_for(name, p, modules, builds, None)
++                m.replacements[module] = p
++        if m.replacements or m.patches or m.romfs:
++            mods.append(m)
++        else:
++            log(f'mods: {mod_dir} has no romfs/, exefs/ module or patch; skipped')
++    return mods
++
++
++# --------------------------------------------------------------------------------------------- staging
++
++def _link_or_copy(src, dst):
++    dst.parent.mkdir(parents=True, exist_ok=True)
++    try:
++        dst.unlink()
++    except FileNotFoundError:
++        pass
++    try:
++        os.link(src, dst)
++    except OSError:
++        shutil.copy2(src, dst)
++
++
++def _stage_exefs(exe_dir, replacements):
++    """A sibling of exe_dir holding every file of it, with the replaced modules swapped in: exe_dir.parent
++    (the version folder with the RomFS) is unchanged, which collect_nros needs"""
++    staged = exe_dir.with_name(exe_dir.name + '_mods')
++    shutil.rmtree(staged, ignore_errors=True)
++    staged.mkdir(parents=True)
++    for p in exe_dir.iterdir():
++        if p.is_file():
++            _link_or_copy(p, staged / p.name)
++    for module, src in replacements.items():
++        _link_or_copy(src, staged / module)
++    (staged / '.dm_mods_staged').write_text('', encoding='utf-8')
++    return staged
++
++
++def prepare(exe_dir, mods_folder, title_id, modules, log=print):
++    """Discover the mods and stage full module replacements. Returns a Plan; the rewrite must read
++    plan.exe_dir (the original folder when nothing is replaced)."""
++    exe_dir = Path(exe_dir)
++    root = resolve_root(mods_folder, title_id) if mods_folder else None
++    if not _mod_dirs(root):   # no mods folder, or one with nothing in it: no module is read
++        return Plan(root, title_id, [], list(modules), {}, exe_dir, exe_dir)
++    builds = {}
++    for m in modules:
++        p = exe_dir / m
++        if not p.is_file():
++            raise ModError(f'{p}: no module to compare a mod against')
++        builds[m] = nso.load(p.read_bytes(), m).build_id
++    mods = discover(root, title_id, modules, builds, log)
++    plan = Plan(root, title_id, mods, list(modules), builds, exe_dir, exe_dir)
++    for m in mods:
++        for module, src in sorted(m.replacements.items()):
++            want = builds[module]
++            got = nso.load(src.read_bytes(), str(src)).build_id
++            if got != want:
++                raise ModError(f'{src}: {module} is build {want[:0x10].hex()}, the mod replaces {got[:0x10].hex()} '
++                               f'(a full NSO replacement must be the same build)')
++            if module in plan.replacements:
++                first = next(x for x in mods if plan.replacements[module] in x.replacements.values())
++                log(f'mods: {m.name} also replaces {module}; {first.name} wins (folder order)')
++                continue
++            plan.replacements[module] = src
++        for p in m.patches:
++            if p.module in plan.replacements:
++                # a patch of a module the same or an earlier mod replaces: it applies to the rewritten replacement
++                pass
++            plan.patches.append(p)
++    if plan.replacements:
++        if not (exe_dir / '.dm_mods_staged').is_file():   # a nested rewrite (NRO capture) already reads a staged folder
++            plan.exe_dir = _stage_exefs(exe_dir, plan.replacements)
++        log(f'mods: {len(plan.replacements)} module(s) replaced: {", ".join(sorted(plan.replacements))}')
++    for m in mods:
++        parts = []
++        if m.romfs:
++            parts.append(f'romfs {m.romfs}')
++        if m.replacements:
++            parts.append('replaces ' + ', '.join(sorted(m.replacements)))
++        if m.patches:
++            parts.append('patches ' + ', '.join(sorted({p.module for p in m.patches})))
++        log(f'mods: {m.name}: ' + '; '.join(parts))
++    return plan
++
++
++# --------------------------------------------------------------------------------------------- applying
++
++def _read_runs(path):
++    """[(offset, length)] of a table with "# key" headers and offset/length columns (changed.tsv)"""
++    out = []
++    if not Path(path).is_file():
++        return out
++    for line in Path(path).read_text(encoding='utf-8', errors='replace').splitlines():
++        if not line or line.startswith('#'):
++            continue
++        c = line.split('\t')
++        try:
++            out.append((int(c[0], 0), int(c[1], 0)))
++        except (ValueError, IndexError):
++            continue
++    return out
++
++
++def _read_cuts(path):
++    """[(offset, length, reason)] of a cuts.tsv"""
++    out = []
++    if not Path(path).is_file():
++        return out
++    for line in Path(path).read_text(encoding='utf-8', errors='replace').splitlines():
++        if not line or line.startswith('#'):
++            continue
++        c = line.split('\t')
++        try:
++            out.append((int(c[0], 0), max(len(c[1]), len(c[2])) // 2, c[3] if len(c) > 3 else ''))
++        except (ValueError, IndexError):
++            continue
++    return out
++
++
++def _overlaps(a, n, runs):
++    return [r for r in runs if a < r[0] + r[1] and r[0] < a + n]
++
++
++def _rewrite_key(patched):
++    k = Path(patched).with_name(Path(patched).name + '.key')
++    try:
++        return k.read_text(encoding='utf-8').partition('\n')[0]
++    except OSError:
++        return ''
++
++
++def apply(plan, patched_dir, log=print, allow_conflicts=False, dry_run=False):
++    """Apply plan.patches to <module>.patched.bin, keeping the pristine rewrite in .base.
++    Returns the number of patches applied (0 when the plan is empty)."""
++    patched_dir = Path(patched_dir)
++    patched = {}
++    for p in plan.patches:
++        patched.setdefault(p.module, []).append(p)
++    key = _rewrite_key(patched_dir)
++    stamp = patched_dir / 'mods.base.key'
++    try:
++        same = stamp.is_file() and stamp.read_text(encoding='utf-8') == key
++    except OSError:
++        same = False
++    if not patched:
++        # no mod patches a module now: restore the pristine rewrite when the rewrite was reused, or
++        # drop the bases when it ran again (they are then from an older rewrite)
++        for base in sorted(patched_dir.glob('*.patched.bin.base')):
++            module = base.name[:-len('.patched.bin.base')]
++            out = patched_dir / f'{module}.patched.bin'
++            if same and out.is_file():
++                if not dry_run:
++                    shutil.copyfile(base, out)
++                    log(f'mods: {module}: restored the rewrite (no mod patches it now)')
++            elif not dry_run:
++                base.unlink()
++        return 0
++    if not same:
++        # the rewrite ran again: its output is pristine, so it becomes the new base
++        for base in patched_dir.glob('*.patched.bin.base'):
++            base.unlink()
++        for module in patched:
++            out = patched_dir / f'{module}.patched.bin'
++            if not out.is_file():
++                raise ModError(f'{out}: the rewrite did not produce it')
++            if not dry_run:
++                shutil.copyfile(out, patched_dir / f'{module}.patched.bin.base')
++        if not dry_run:
++            stamp.write_text(key, encoding='utf-8')
++
++    applied = 0
++    for module, patches in sorted(patched.items()):
++        out = patched_dir / f'{module}.patched.bin'
++        base = patched_dir / f'{module}.patched.bin.base'
++        if not out.is_file():
++            raise ModError(f'{out}: the rewrite did not produce it')
++        if not base.is_file():
++            if not dry_run:
++                shutil.copyfile(out, base)
++        if not dry_run:
++            shutil.copyfile(base, out)
++        buf = bytearray((base if base.is_file() else out).read_bytes())
++        changed = _read_runs(patched_dir / f'{module}.changed.tsv')
++        cuts = _read_cuts(patched_dir / f'{module}.cuts.tsv')
++        for p in patches:
++            conflicts = []
++            for off, data in p.records:
++                if off < 0 or off + len(data) > len(buf):
++                    raise ModError(f'{p.path}: {module}+{off:#x} + {len(data)} bytes is past the image ({len(buf):#x})')
++                if buf[off:off + len(data)] == data:
++                    continue   # already what the mod writes: no change, and no conflict
++                for r in _overlaps(off, len(data), changed):
++                    conflicts.append((off, len(data), f'rewriter change at {r[0]:#x}+{r[1]:#x}'))
++                for r in _overlaps(off, len(data), cuts):
++                    conflicts.append((off, len(data), f'cut at {r[0]:#x} ({r[2]})'))
++                if not dry_run:
++                    buf[off:off + len(data)] = data
++            if conflicts:
++                lines = '\n'.join(f'  {p.path}: {module}+{o:#x}+{n:#x} overlaps {why}' for o, n, why in conflicts)
++                if not allow_conflicts:
++                    raise ModError(f'{module}: the mod writes over a platform fix, which would undo it '
++                                   f'(pass --allow-conflicts to apply it anyway):\n{lines}')
++                log(f'mods: {module}: --allow-conflicts, applying over a platform fix:\n{lines}')
++            log(f'mods: {module}: {p.mod} {p.kind} {p.path.name} ({len(p.records)} record(s), {p.length} bytes)')
++            applied += 1
++        if not dry_run:
++            out.write_bytes(buf)
++    return applied
++
++
++def mod_files(mods_folder, title_id, exe_dir, modules, log=lambda *a: None):
++    """Every mod file that changes the rewrite, for a stage's cache key (never raises)"""
++    try:
++        exe_dir = Path(exe_dir)
++        root = resolve_root(mods_folder, title_id) if mods_folder else None
++        if not _mod_dirs(root):
++            return []
++        builds = {m: nso.load((exe_dir / m).read_bytes(), m).build_id for m in modules}
++        mods = discover(root, title_id, modules, builds, log)
++        return [p for m in mods for p in m.replacements.values()] + [p.path for m in mods for p in m.patches]
++    except Exception:
++        return []
++
++
++def main(argv=None):
++    ap = argparse.ArgumentParser(prog='mod_apply.py', description=__doc__.splitlines()[0])
++    ap.add_argument('mods', help='the mods folder (one subfolder per mod, or <title ID>/ below it)')
++    ap.add_argument('exe_dir', help='the version\'s ExeFS folder')
++    ap.add_argument('patched', help='the rewritten modules folder (patched_<package>)')
++    ap.add_argument('--title', default=None, help='the base game title ID (default: the mods folder itself)')
++    ap.add_argument('--allow-conflicts', action='store_true',
++                    help='apply a patch that overwrites a rewriter change or a cut, instead of refusing it')
++    ap.add_argument('--dry-run', action='store_true', help='check the mods and say what would happen')
++    a = ap.parse_args(argv)
++    if not Path(a.mods).is_dir():
++        ap.error(f'{a.mods}: not a folder')
++    title = a.title
++    if not title:
++        # a folder named like a title ID (16 hex digits) is taken as one; else the one title folder
++        # below it, so `mods` with a single game's folder works as well as the game's own folder
++        name = Path(a.mods).name
++        if len(name) == 16 and all(c in HEX for c in name):
++            title = name
++        else:
++            try:
++                subs = [d.name for d in Path(a.mods).iterdir()
++                        if d.is_dir() and len(d.name) == 16 and all(c in HEX for c in d.name)]
++            except OSError:
++                subs = []
++            if len(subs) > 1:
++                ap.error(f'{a.mods} holds {len(subs)} title folders; pass --title <title ID>')
++            title = subs[0] if subs else ''
++    exe_dir = Path(a.exe_dir)
++    modules = [p.name for p in sorted(exe_dir.iterdir()) if p.is_file() and _is_nso(p)]
++    try:
++        plan = prepare(exe_dir, a.mods, title, modules, log=lambda s: print(s, file=sys.stderr))
++        n = apply(plan, a.patched, log=lambda s: print(s, file=sys.stderr), allow_conflicts=a.allow_conflicts,
++                  dry_run=a.dry_run)
++    except (ModError, ValueError) as e:
++        print(f'[RED] mods: {e}', file=sys.stderr)
++        return 1
++    print(f'mods: {len(plan.mods)} mod(s), {len(plan.replacements)} replaced module(s), {n} patch(es)'
++          + (' (dry run)' if a.dry_run else ''), file=sys.stderr)
++    for name, r in plan.romfs_dirs():
++        print(f'mods: {name}: romfs {r}', file=sys.stderr)
++    return 0
++
++
++if __name__ == '__main__':
++    sys.exit(main())
+diff --git a/dm/tools/tests/test_mod_apply.py b/dm/tools/tests/test_mod_apply.py
+new file mode 100644
+index 0000000..d031366
+--- /dev/null
++++ b/dm/tools/tests/test_mod_apply.py
+@@ -0,0 +1,165 @@
++"""Mods (dm/tools/mod_apply.py): the IPS/IPS32 and pchtxt parsers, the layouts a mods folder may use,
++and the apply step's base copy, conflict refusal and restore when a mod is removed. No game files."""
++import sys
++import tempfile
++import unittest
++from pathlib import Path
++
++sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
++import mod_apply
++
++BID = bytes.fromhex('ABCDEF0123456789' + '00' * 24)
++
++
++def ips16(records, rle=None):
++    """A PATCH IPS file: records are (offset, bytes); rle is (offset, count, byte)"""
++    out = bytearray(b'PATCH')
++    for off, data in records:
++        out += off.to_bytes(3, 'big') + len(data).to_bytes(2, 'big') + data
++    if rle:
++        off, count, val = rle
++        out += off.to_bytes(3, 'big') + b'\0\0' + count.to_bytes(2, 'big') + bytes([val])
++    return bytes(out + b'EOF')
++
++
++class Parsers(unittest.TestCase):
++    def test_ips_and_ips32(self):
++        with tempfile.TemporaryDirectory() as d:
++            p = Path(d, 'main.ips')
++            p.write_bytes(ips16([(0x10, b'abc')], rle=(0x20, 4, 0xAA)))
++            self.assertEqual(mod_apply.parse_ips(p), [(0x10, b'abc'), (0x20, b'\xAA' * 4)])
++            q = Path(d, 'main32.ips')
++            q.write_bytes(b'IPS32' + (0x1234).to_bytes(4, 'big') + (2).to_bytes(2, 'big') + b'xy' + b'EEOF')
++            self.assertEqual(mod_apply.parse_ips(q), [(0x1234, b'xy')])
++            r = Path(d, 'bad.ips')
++            r.write_bytes(b'PATCH' + (0x10).to_bytes(3, 'big') + (3).to_bytes(2, 'big') + b'a')
++            with self.assertRaises(mod_apply.ModError):
++                mod_apply.parse_ips(r)
++
++    def test_pchtxt(self):
++        with tempfile.TemporaryDirectory() as d:
++            p = Path(d, 'main.pchtxt')
++            p.write_text('// a comment\n@nsobid-ABCDEF0123456789\n@flag offset_shift 0x100\n'
++                         '0010 DE AD BE EF\n0020 01 02\n@stop\n0030 FF\n')
++            bid, recs = mod_apply.parse_pchtxt(p)
++            self.assertEqual(bid, bytes.fromhex('ABCDEF0123456789'))
++            self.assertEqual(recs, [(0x110, bytes.fromhex('DEADBEEF')), (0x120, b'\x01\x02')])
++            bad = Path(d, 'bad.pchtxt')
++            bad.write_text('0010 ZZ\n')
++            with self.assertRaises(mod_apply.ModError):
++                mod_apply.parse_pchtxt(bad)
++
++
++class Discovery(unittest.TestCase):
++    def test_layouts(self):
++        with tempfile.TemporaryDirectory() as d:
++            root = Path(d, 'mods', '0100ABCD')
++            (root / 'a' / 'romfs' / 'data').mkdir(parents=True)
++            (root / 'a' / 'romfs' / 'data' / 'x').write_text('1')
++            (root / 'b' / 'exefs').mkdir(parents=True)
++            (root / 'b' / 'exefs' / 'main.ips').write_bytes(ips16([(0, b'\x00')]))
++            (root / 'c' / 'contents' / '0100ABCD' / 'romfs').mkdir(parents=True)
++            (root / 'c' / 'contents' / '0100ABCD' / 'romfs' / 'y').write_text('2')
++            (root / 'd' / 'exefs_patches' / 'a patch').mkdir(parents=True)
++            (root / 'd' / 'exefs_patches' / 'a patch' / 'ABCDEF0123456789.ips').write_bytes(ips16([(0, b'\x00')]))
++            (root / 'e' / 'exefs').mkdir(parents=True)
++            (root / 'e' / 'exefs' / 'main').write_bytes(b'NSO0' + b'\0' * 64)
++            mods = mod_apply.discover(root, '0100ABCD', ['main'], {'main': BID}, log=lambda *a: None)
++            by = {m.name: m for m in mods}
++            self.assertEqual(by['a'].romfs, root / 'a' / 'romfs')
++            self.assertEqual(by['c'].romfs, root / 'c' / 'contents' / '0100ABCD' / 'romfs')
++            self.assertEqual(by['b'].patches[0].module, 'main')
++            self.assertEqual(len(by['b'].patches), 1)   # exefs/ and ExeFS/ may be one directory on a case-insensitive filesystem
++            self.assertEqual(by['d'].patches[0].module, 'main')   # named by build ID
++            self.assertEqual(len(by['d'].patches), 1)
++            self.assertEqual(by['e'].replacements['main'], root / 'e' / 'exefs' / 'main')
++
++    def test_flat_mod_is_its_own_romfs(self):
++        with tempfile.TemporaryDirectory() as d:
++            root = Path(d, 'mods')
++            (root / 'flat' / 'data').mkdir(parents=True)
++            (root / 'flat' / 'data' / 'x').write_text('1')
++            (root / 'flat' / 'exefs').mkdir()
++            mods = mod_apply.romfs_mods(root, '', log=lambda *a: None)
++            self.assertEqual(mods, [('flat', root / 'flat', True)])
++
++    def test_root_that_is_one_mod(self):
++        with tempfile.TemporaryDirectory() as d:
++            root = Path(d, 'My Mod')
++            (root / 'romfs' / 'data').mkdir(parents=True)
++            (root / 'exefs').mkdir()
++            (root / 'exefs' / 'main.ips').write_bytes(ips16([(0, b'\x00')]))
++            mods = mod_apply.discover(root, '0100ABCD', ['main'], {'main': BID}, log=lambda *a: None)
++            self.assertEqual([m.name for m in mods], ['My Mod'])
++            self.assertEqual(mods[0].romfs, root / 'romfs')
++            self.assertEqual(mods[0].patches[0].module, 'main')
++            self.assertEqual(mod_apply.romfs_mods(root, '0100ABCD'), [('My Mod', root / 'romfs', False)])
++
++
++def fake_nso(build_id):
++    """A minimal valid NSO: three uncompressed 4 KiB segments, no hashes, the build ID at +0x40"""
++    import struct
++    h = bytearray(0x100)
++    h[0:4] = b'NSO0'
++    struct.pack_into('<I', h, 0xc, 0)
++    for i in range(3):
++        struct.pack_into('<III', h, 0x10 + i * 0x10, i * 0x1000, i * 0x1000, 0x1000)
++    struct.pack_into('<I', h, 0x3c, 0)
++    h[0x40:0x60] = build_id
++    return bytes(h) + b'\0' * 0x3000
++
++
++class Staging(unittest.TestCase):
++    def test_prepare_stages_and_checks_build_id(self):
++        with tempfile.TemporaryDirectory() as d:
++            exe = Path(d, 'v0', 'ExeFS')
++            exe.mkdir(parents=True)
++            (exe / 'main').write_bytes(fake_nso(BID))
++            (exe / 'sdk').write_bytes(fake_nso(BID))
++            mods = Path(d, 'mods', '0100ABCD')
++            (mods / 'm' / 'exefs').mkdir(parents=True)
++            (mods / 'm' / 'exefs' / 'main').write_bytes(fake_nso(BID))
++            (mods / 'm' / 'romfs').mkdir()
++            (mods / 'm' / 'romfs' / 'x').write_text('1')
++            plan = mod_apply.prepare(exe, Path(d, 'mods'), '0100ABCD', ['main', 'sdk'], log=lambda *a: None)
++            self.assertEqual(plan.exe_dir.name, 'ExeFS_mods')
++            self.assertEqual((plan.exe_dir / 'main').read_bytes(), (mods / 'm' / 'exefs' / 'main').read_bytes())
++            self.assertEqual((plan.exe_dir / 'sdk').read_bytes(), (exe / 'sdk').read_bytes())
++            self.assertEqual(plan.romfs_dirs(), [('m', mods / 'm' / 'romfs')])
++            (mods / 'm' / 'exefs' / 'main').write_bytes(fake_nso(bytes(32)))
++            with self.assertRaises(mod_apply.ModError):
++                mod_apply.prepare(exe, Path(d, 'mods'), '0100ABCD', ['main', 'sdk'], log=lambda *a: None)
++
++
++class Applying(unittest.TestCase):
++    def _plan(self, out, patches):
++        mod = mod_apply.Mod('m', out, out, None, patches=patches)
++        return mod_apply.Plan(out, 'X', [mod], ['main'], {'main': BID}, out, out, patches=patches)
++
++    def test_base_conflict_and_restore(self):
++        with tempfile.TemporaryDirectory() as d:
++            out = Path(d, 'patched')
++            out.mkdir()
++            pristine = bytes(range(256))
++            (out / 'main.patched.bin').write_bytes(pristine)
++            (out / 'main.changed.tsv').write_text('# BUILD_ID\tX\n0x20\t0x4\n')
++            (out / 'main.cuts.tsv').write_text('# BUILD_ID\tX\n0x30\t00000000\t00000000\tnop\n')
++            patch = mod_apply.Patch('m', Path(d, 'main.ips'), 'ips', 'main', [(0x10, b'AB')])
++            plan = self._plan(out, [patch])
++            mod_apply.apply(plan, out, log=lambda *a: None)
++            self.assertEqual((out / 'main.patched.bin').read_bytes()[0x10:0x12], b'AB')
++            self.assertEqual((out / 'main.patched.bin.base').read_bytes(), pristine)
++            mod_apply.apply(plan, out, log=lambda *a: None)   # again: applied once, not twice
++            self.assertEqual((out / 'main.patched.bin').read_bytes()[0x10:0x12], b'AB')
++            patch.records = [(0x20, b'ZZ')]
++            with self.assertRaises(mod_apply.ModError):
++                mod_apply.apply(plan, out, log=lambda *a: None)
++            mod_apply.apply(plan, out, log=lambda *a: None, allow_conflicts=True)
++            self.assertEqual((out / 'main.patched.bin').read_bytes()[0x20:0x22], b'ZZ')
++            plan.patches = []   # the mod is gone: the pristine rewrite comes back
++            mod_apply.apply(plan, out, log=lambda *a: None)
++            self.assertEqual((out / 'main.patched.bin').read_bytes(), pristine)
++
++
++if __name__ == '__main__':
++    unittest.main()
+diff --git a/docs/frontends.md b/docs/frontends.md
+index 6e4797e..faadf35 100644
+--- a/docs/frontends.md
++++ b/docs/frontends.md
+@@ -162,6 +162,16 @@ Cheats are files, not settings: the host (`dm/host/hle_cheats.c`) reads Atmosph
+ - **The iPhone.** The engine is compiled into the iOS host too (without safe mode), with the same folder rule, but the iOS app sets neither `DM_CHEATS` nor `DM_ROOT`, so cheats are off there unless `Documents/env.txt` names a folder with `DM_CHEATS`; even then they write data only, never code (the app's code pages are signed). Giving the iOS app a default, `Documents/cheats`, is the natural next step once a front end wants to manage cheats on a device; it is not in this change.
+ - **Carrying a file to another build.** `scripts/cheat_anchor.py` imports a cheat file into a version-independent source and compiles it for any build of the game ([the rewriter reference](reference/rewriter.md#cheats-carried-across-game-updates)). A front end need not know about it: the compiled `<build ID>.txt` is an ordinary cheat file, and its `.meta.tsv` makes the panel richer.
+ 
++## Mods
++
++Mods are files, not settings, and come in two kinds. A **RomFS mod** only replaces or adds data, and needs no rebuild: the `rom` mount layers it over the game's RomFS at run time (`dm/host/hle_fs.c`). A **code mod** changes a module (`main`, `subsdk*`, `sdk`), which iOS cannot load from a document: the app runs only the modules embedded in its signed executable, so a code mod has to be applied before the rewrite and packed into a new IPA.
++
++- **The folder.** `DM_MODS_DIR=<dir>[:<dir>…]` lists the mods folders, in order. The iOS app sets it to `Documents/mods/<title ID>` and, when the build carries mods, `<App>/mods/<title ID>` after it; a `Documents/env.txt` or launch environment's own `DM_MODS_DIR` wins. The Mac launcher does not set it.
++- **The layout.** Each subfolder of a mods folder is one mod. Its `romfs/` is the overlay root when it has one; otherwise the mod folder itself is (files directly under it). A mods folder that is itself one mod (it has `romfs/`) is taken as one. This accepts Atmosphère's `contents/<title ID>/<mod>/romfs/…`, Ryujinx/yuzu's `mods/contents/<title ID>/…`, and a plain `romfs/` + `exefs/` folder, once the `<title ID>` level has been picked as the mods folder.
++- **Order.** Mods sort by folder name. The explicit `DM_ROMFS_OVERLAY` roots come first, then each mods folder in `DM_MODS_DIR` order and each mod in name order; the first root that has a path wins, and the base RomFS answers where none has it. Two mods that change the same file therefore have a defined winner (the first by name), not an error.
++- **What the overlay covers.** Loose files and files inside an unpacked RomFS only. A mod that replaces a file inside a packed archive (a `.pak`, a `.bundle`) needs that archive rebuilt; the overlay cannot see into it. The overlay applies to the `rom` mount, not to a DLC mount.
++- **Code mods.** The Windows front end applies them before the rewrite (`dm/tools/mod_apply.py`, the mods row's folder, `DM_MODS`): a replaced `<module>` (a full NSO) is staged for `patch_nso.py`, and `.ips` / `.pchtxt` patches are applied to the rewritten `<module>.patched.bin`; a build ID mismatch is refused, and a patch that touches a registered cut or a rewrite site is refused too, since it would undo a platform fix (`DM_MODS_ALLOW_CONFLICTS=1` applies it anyway and logs it). The build then runs the rewrite, `gen_embed.py`, the link and the IPA pack again, and the player reinstalls over the same bundle ID, which keeps saves and `Documents`. Extraction and shaders stay cached unless the mod changes them. A RomFS part of the same mod is copied into `<App>/mods/<title ID>/<mod>/` so it ships with the IPA, and `Documents/mods/<title ID>/` still wins at run time. A mod removed from the folder is undone on the next build: the pristine rewrite kept beside the patched module is restored.
++
+ ## An app that hosts the engine
+ 
+ An app that links the host and the front end's game view into its own process (a launcher holding several games, say) has these hooks in `dm/host/front.h`. nxnative's own apps do not use them, so its tests and regression runs do not cover them. Each one is unset by default, and a hook must be set before the game starts.

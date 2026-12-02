@@ -460,6 +460,12 @@ def find_romfs_candidates(
         add(out_p / tid_up / 'romfs.img')
         add(out_p / f'{tid_up}.app')
         add(out_p / 'romfs' / 'romfs.img')
+        # The archive's real folder is sanitized (for example "Zelda: Breath..." loses the colon),
+        # so the literal game_name paths above miss it. Reuse the archive scanner, which follows
+        # the folder's .titleid / image sidecar instead of guessing its display-name spelling.
+        from . import post_build_cleanup as pbc
+        for image in pbc.reusable_romfs_images(out_p, tid_up):
+            add(Path(image))
 
     work_p = Path(work_dir) if work_dir else None
     if work_p:

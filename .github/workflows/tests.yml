@@ -250,6 +250,13 @@ jobs:
                   err = 1 if (rc != 0 or log_err is not None) else 0
                   if err:
                       print(f'::error::{path} failed', flush=True)
+                      # Keep each assertion beside the failing-file annotation: the logs artifact
+                      # needs repository access, the check annotations do not.
+                      lines = out.splitlines()
+                      for i, line in enumerate(lines):
+                          if line.startswith(('FAIL: ', 'ERROR: ')):
+                              for detail in lines[i:i + 17]:
+                                  print(f'::error::{detail}', flush=True)
                   print('::endgroup::', flush=True)
               return err
 

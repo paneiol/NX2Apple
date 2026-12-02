@@ -47,6 +47,7 @@ from . import build_queue as bq
 from . import features as feat
 from . import inputs
 from . import library as lib
+from . import mods as mod_tools
 from . import platform_util as pu
 from . import refresh_flow as rf
 from . import seed_compression as sc
@@ -291,9 +292,11 @@ class MainWindow(QMainWindow):
 
         self.library_page = self._build_library_page()
         self.builds_page = self._build_builds_page()
+        self.mods_page = self._build_mods_page()
         self.settings_page = self._build_settings_page()
         self.scroll_col.addWidget(self.library_page, 1)
         self.scroll_col.addWidget(self.builds_page)
+        self.scroll_col.addWidget(self.mods_page)
         self.scroll_col.addWidget(self.settings_page)
         self.scroll.setWidget(scroll_body)
 
@@ -319,6 +322,7 @@ class MainWindow(QMainWindow):
             ('appUpdateFound', self._on_app_update),
             ('appRelaunching', QApplication.quit),
             ('libraryChanged', self._refresh_library),
+            ('libraryChanged', self._refresh_mods_page),
             ('driveCopyStateChanged', self._refresh_install_card),
             ('driveCopyProgress', self._on_drive_copy_progress),
             ('driveCopyFinished', self._on_drive_copy_finished),
@@ -421,7 +425,7 @@ class MainWindow(QMainWindow):
         left_lay.addStretch(1)
         row.addWidget(left_slot, 1)
 
-        # Center column: dual-pill segmented navigation (Library | Builds)
+        # Center column: segmented navigation (Library | Builds | Mods)
         nav_host = QWidget(bar)
         nav_host.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Preferred)
         nav_wrap = QHBoxLayout(nav_host)
@@ -431,6 +435,7 @@ class MainWindow(QMainWindow):
             [
                 ('library', self.m.t('nav.library')),
                 ('builds', self.m.t('nav.builds')),
+                ('mods', self.m.t('nav.mods')),
             ],
             selected='library',
         )
@@ -521,14 +526,15 @@ class MainWindow(QMainWindow):
 
     def _switch_page(self, page_id: str) -> None:
         self._current_page = page_id
-        if page_id in ('library', 'builds'):
+        if page_id in ('library', 'builds', 'mods'):
             self._last_main_page = page_id
         self.library_page.setVisible(page_id == 'library')
         self.builds_page.setVisible(page_id == 'builds')
+        self.mods_page.setVisible(page_id == 'mods')
         self.settings_page.setVisible(page_id == 'settings')
         self.stack.setCurrentIndex(0)
         self.scroll.verticalScrollBar().setValue(0)
-        self.nav_seg.set_selected(page_id if page_id in ('library', 'builds') else '')
+        self.nav_seg.set_selected(page_id if page_id in ('library', 'builds', 'mods') else '')
         is_settings = page_id == 'settings'
         target_btn_name = 'iconBtnActive' if is_settings else 'iconBtn'
         self.settings_btn.setIcon(
@@ -545,6 +551,8 @@ class MainWindow(QMainWindow):
         self._refresh_activity_bar()
         if page_id == 'library':
             self._refresh_library()
+        elif page_id == 'mods':
+            self._refresh_mods_page()
 
     # ================================================================ Engine Banner
 
@@ -2889,7 +2897,129 @@ class MainWindow(QMainWindow):
             except OSError as e:
                 self._append_log(self.m.t('log.exportFail', str(e)) + '\n')
 
-    # ================================================================ Page 2: Settings
+    # ================================================================ Page 2: Mods
+
+    def _build_mods_page(self) -> QWidget:
+        body = QWidget()
+        col = QVBoxLayout(body)
+        col.setContentsMargins(40, 28, 40, 36)
+        col.setSpacing(20)
+        self._mods_last_note = ''
+        self._mods_games_sig: tuple[str, ...] = ()
+        self.mods_heading = CardPageHeading(self.m.t('mods.heading'), self.m.t('mods.intro'))
+        col.addWidget(self.mods_heading)
+
+        self.mods_group = CardGroup(title=self.m.t('mods.folder'))
+        grp = self.mods_group
+        game_row = QWidget()
+        game_lay = QHBoxLayout(game_row)
+        game_lay.setContentsMargins(18, 13, 18, 13)
+        self.mods_game_label = QLabel(self.m.t('mods.game'))
+        game_lay.addWidget(self.mods_game_label)
+        self.mods_game_combo = QComboBox()
+        self.mods_game_combo.setMinimumWidth(280)
+        self.mods_game_combo.currentIndexChanged.connect(self._mods_selection_changed)
+        game_lay.addWidget(self.mods_game_combo, 1)
+        grp.add_row(game_row)
+        grp.add_divider()
+
+        folder_row = QWidget()
+        folder_lay = QHBoxLayout(folder_row)
+        folder_lay.setContentsMargins(18, 13, 18, 13)
+        self.mods_path_label = ElidedLabel('', elide_mode=Qt.ElideMiddle)
+        self.mods_path_label.setObjectName('mono')
+        folder_lay.addWidget(self.mods_path_label, 1)
+        self.mods_folder_btn = QPushButton(self.m.t('data.choose'))
+        self.mods_folder_btn.clicked.connect(lambda: self._pick_input('mods', False))
+        folder_lay.addWidget(self.mods_folder_btn)
+        grp.add_row(folder_row)
+        grp.add_divider()
+
+        actions = QWidget()
+        actions_lay = QHBoxLayout(actions)
+        actions_lay.setContentsMargins(18, 13, 18, 13)
+        self.mods_compile_btn = QPushButton(self.m.t('mods.compile'))
+        self.mods_compile_btn.setObjectName('primary')
+        self.mods_compile_btn.clicked.connect(self._mods_compile_clicked)
+        actions_lay.addWidget(self.mods_compile_btn)
+        actions_lay.addStretch(1)
+        grp.add_row(actions)
+
+        self.mods_status_label = QLabel(self.m.t('mods.reinstall'))
+        self.mods_status_label.setObjectName('muted')
+        self.mods_status_label.setWordWrap(True)
+        self.mods_status_label.setContentsMargins(18, 0, 18, 13)
+        grp.add_row(self.mods_status_label)
+        col.addWidget(grp)
+        col.addStretch(1)
+        return body
+
+    def _mods_selected_title(self) -> str:
+        return str(self.mods_game_combo.currentData() or '')
+
+    def _mods_selection_changed(self, _index: int = -1) -> None:
+        self._mods_last_note = ''
+        self._refresh_mods_page()
+
+    def _refresh_mods_page(self, *_args) -> None:
+        if not hasattr(self, 'mods_game_combo'):
+            return
+        games = [g for g in sorted(self.m.library.games, key=lambda g: (g.name.lower(), g.title_id))
+                 if mod_tools.TITLE_ID.fullmatch(g.title_id)]
+        signature = tuple(g.title_id for g in games)
+        selected = self._mods_selected_title()
+        if signature != self._mods_games_sig:
+            self.mods_game_combo.blockSignals(True)
+            self.mods_game_combo.clear()
+            for game in games:
+                self.mods_game_combo.addItem(f'{game.name} ({game.title_id})', game.title_id)
+            index = max(0, self.mods_game_combo.findData(selected))
+            self.mods_game_combo.setCurrentIndex(index)
+            self.mods_game_combo.blockSignals(False)
+            self._mods_games_sig = signature
+        tid = self._mods_selected_title()
+        busy = bool(self.m.running)
+        root = self.m.mods_path or str(lib.default_state_dir() / 'mods')
+        self.mods_path_label.setText(root)
+        self.mods_game_combo.setEnabled(not busy)
+        self.mods_folder_btn.setEnabled(not busy)
+        has_mods = bool(tid) and mod_tools.has_mod_files(root, tid)
+        game = next((g for g in games if g.title_id == tid), None)
+        out_dir = rf._resolve_game_out_dir(game, self.m.out_dir) if game is not None else None
+        status = self.m.fast_refresh_status(tid, out_dir) if tid else {}
+        can_compile = bool(tid and has_mods and status.get('can_refresh'))
+        self.mods_compile_btn.setEnabled(can_compile and not busy)
+        if self.m.running:
+            note = self.m.t('mods.compiling')
+        elif not tid:
+            note = self.m.t('mods.noGame')
+        elif not has_mods:
+            note = self.m.t('mods.noMods')
+        elif not status.get('can_refresh'):
+            note = self.m.t('mods.noSeed')
+        else:
+            note = self._mods_last_note or self.m.t('mods.reinstall')
+        self.mods_status_label.setText(note)
+
+    def _mods_compile_clicked(self) -> None:
+        tid = self._mods_selected_title()
+        game = next((g for g in self.m.library.games if g.title_id == tid), None)
+        if game is None or self.m.running:
+            return
+        if not self.m.mods_path:
+            self.m.mods_path = str(lib.default_state_dir() / 'mods')
+            self.m.settings.setValue('modsPath', self.m.mods_path)
+        self._mods_last_note = self.m.t('mods.compiling')
+        self.m.ipa_kind = mod_tools.kind_for_game(game, self.m.ipa_kind)
+        self.m.start_fast_refresh(
+            tid,
+            out_dir=rf._resolve_game_out_dir(game, self.m.out_dir) or None,
+            game_name=game.name,
+            target='ios',
+            export_shell_at_end=True,
+        )
+
+    # ================================================================ Page 3: Settings
 
     def _build_settings_page(self) -> QWidget:
         sbody = CenteredColumnWidget(
@@ -3756,6 +3886,12 @@ class MainWindow(QMainWindow):
             self.stale_shader_body.setText(t(TEXT[self._stale_shader_reason]))
 
         # Headings & Cards
+        self.mods_heading.set_text(t('mods.heading'), t('mods.intro'))
+        self.mods_group.set_title(t('mods.folder'))
+        self.mods_game_label.setText(t('mods.game'))
+        self.mods_compile_btn.setText(t('mods.compile'))
+        self.mods_folder_btn.setText(t('data.choose'))
+        self._refresh_mods_page()
         self.running_setup.setText(t('section.setup'))
         self.preparing.setText(t('library.preparing'))
         self._refresh_engine_switcher()
@@ -4331,6 +4467,7 @@ class MainWindow(QMainWindow):
         self.build_btn.style().polish(self.build_btn)
         self._refresh_seed_compress_row()
         self._refresh_queue_card()
+        self._refresh_mods_page()
 
     def _append_log(self, s: str) -> None:
         c = self.log.textCursor()
@@ -4345,13 +4482,15 @@ class MainWindow(QMainWindow):
 
     def _on_finished(self, ok: bool, note: str) -> None:
         t = self.m.t
+        self._mods_last_note = note
+        self._refresh_mods_page()
         self._failed = not ok
         if ok:
             out = self.m.mac_app_path or self.m.ipa_path
             self.footer.setText(note or (t('status.output', out) if out else t('msg.done')))
         else:
             self.footer.setText(note or t('msg.buildFailed'))
-            if self._current_page != 'builds':
+            if self._current_page not in ('builds', 'mods'):
                 self._switch_page('builds')
             self._set_log_expanded(True)
             self.body_col.activate()

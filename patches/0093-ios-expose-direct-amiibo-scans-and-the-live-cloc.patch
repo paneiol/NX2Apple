@@ -1,0 +1,95 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: seedds <seedds@gmail.com>
+Date: Wed, 2 Dec 2026 09:30:35 +0100
+Subject: [PATCH] ios: expose direct amiibo scans and the live clock-offset
+ file
+
+The Windows in-game menu can scan a chosen Documents/amiibo path through dm_menu_amiibo_scan instead of going through a selection file. Let the Files picker accept .nfc as well as .bin, and name Documents/time_offset.txt on both the one-game boot path and the shell framework path so hle_time.c sees the Clock menu's offset.
+
+Upstream-Status: pending
+Reason: In-game menu bridge for direct Documents/amiibo scans and the Documents/time_offset.txt path used by the Clock menu
+Issue: none
+
+---
+ dm/ios/Sources/DmGameMenu.h  | 1 +
+ dm/ios/Sources/front_ios.m   | 6 +++++-
+ dm/ios/Sources/main.m        | 1 +
+ dm/ios/framework/ShellGlue.m | 8 ++++++++
+ 4 files changed, 15 insertions(+), 1 deletion(-)
+
+diff --git a/dm/ios/Sources/DmGameMenu.h b/dm/ios/Sources/DmGameMenu.h
+index e29ab00..41beeae 100644
+--- a/dm/ios/Sources/DmGameMenu.h
++++ b/dm/ios/Sources/DmGameMenu.h
+@@ -68,6 +68,7 @@ typedef struct {
+ bool dm_menu_has_nfp(void);
+ bool dm_menu_amiibo_name(char *out, int cap);
+ void dm_menu_amiibo_remove(void);
++int dm_menu_amiibo_scan(const char *path);   // 1 loaded, 0 not an amiibo dump, -1 another tag is active
+ void dm_menu_amiibo_pick(const DmAmiiboAlertText *text);
+ void dm_amiibo_picker_teardown(void);
+ #ifdef __cplusplus
+diff --git a/dm/ios/Sources/front_ios.m b/dm/ios/Sources/front_ios.m
+index 646f4e4..da57c61 100644
+--- a/dm/ios/Sources/front_ios.m
++++ b/dm/ios/Sources/front_ios.m
+@@ -1319,12 +1319,14 @@ bool dm_menu_amiibo_name(char *out, int cap) {
+ 
+ void dm_menu_amiibo_remove(void) { dm_amiibo_remove(); }
+ 
++int dm_menu_amiibo_scan(const char *path) { return dm_amiibo_scan(path); }
++
+ void dm_menu_amiibo_pick(const DmAmiiboAlertText *text) {
+     uint64_t epoch = atomic_load(&g_quit_epoch);
+     NSString *activeTitle = amiibo_copy_str(text ? text->already_active_title : NULL, @"Amiibo already on the reader");
+     NSString *activeMsg = amiibo_copy_str(text ? text->already_active_message : NULL, @"Remove the current amiibo or wait for the game to finish reading it before scanning another.");
+     NSString *invalidTitle = amiibo_copy_str(text ? text->invalid_file_title : NULL, @"Not an amiibo dump");
+-    NSString *invalidMsg = amiibo_copy_str(text ? text->invalid_file_message : NULL, @"The file is not a raw amiibo image (a .bin of 520 to 572 bytes).");
++    NSString *invalidMsg = amiibo_copy_str(text ? text->invalid_file_message : NULL, @"The file is not a raw amiibo image (a .bin of 520 to 572 bytes) or a Flipper .nfc dump.");
+     NSString *unreadTitle = amiibo_copy_str(text ? text->unreadable_title : NULL, @"Could not open file");
+     NSString *unreadMsg = amiibo_copy_str(text ? text->unreadable_message : NULL, @"The selected file could not be read from Files.");
+     NSString *okTitle = amiibo_copy_str(text ? text->ok_title : NULL, @"OK");
+@@ -1337,6 +1339,8 @@ void dm_menu_amiibo_pick(const DmAmiiboAlertText *text) {
+         NSMutableArray<UTType *> *types = [NSMutableArray arrayWithObject:UTTypeData];
+         UTType *binType = [UTType typeWithFilenameExtension:@"bin"];
+         if (binType && ![types containsObject:binType]) [types addObject:binType];
++        UTType *nfcType = [UTType typeWithFilenameExtension:@"nfc"];
++        if (nfcType && ![types containsObject:nfcType]) [types addObject:nfcType];
+         UIDocumentPickerViewController *picker = [[UIDocumentPickerViewController alloc] initForOpeningContentTypes:types asCopy:YES];
+         picker.allowsMultipleSelection = NO;
+         DmAmiiboPickerDelegate *del = [DmAmiiboPickerDelegate new];
+diff --git a/dm/ios/Sources/main.m b/dm/ios/Sources/main.m
+index 3a9b15e..564bb5f 100644
+--- a/dm/ios/Sources/main.m
++++ b/dm/ios/Sources/main.m
+@@ -232,6 +232,7 @@ static int boot_env(void) {
+     NSFileManager *fm = NSFileManager.defaultManager;
+     NSString *doc = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES)[0];
+     NSString *res = NSBundle.mainBundle.resourcePath;
++    setenv("DM_TIME_OFFSET", [[doc stringByAppendingPathComponent:@"time_offset.txt"] fileSystemRepresentation], 0);   // the in-game Clock menu's live day offset
+     for (NSString *d in @[@"save", @"temp", @"mods"]) [fm createDirectoryAtPath:[doc stringByAppendingPathComponent:d] withIntermediateDirectories:YES attributes:nil error:nil];
+     // Keep game files, scratch data, mods and local save-backups out of device backups (Documents is backed up by default; a RomFS is many GB and APFS clones inside save-backups upload un-deduplicated). Live saves, logs and the pipeline list stay in the backup
+     for (NSString *d in [@[@"romfs", @"aoc", @"temp", @"mods", @"save-backups"] arrayByAddingObjectsFromArray:[romfs_document_images(doc) valueForKey:@"lastPathComponent"]]) {
+diff --git a/dm/ios/framework/ShellGlue.m b/dm/ios/framework/ShellGlue.m
+index fe871b4..d68a96f 100644
+--- a/dm/ios/framework/ShellGlue.m
++++ b/dm/ios/framework/ShellGlue.m
+@@ -24,10 +24,18 @@ static char **g_argv __attribute__((section("__DATA,__dm_keep")));
+ static int g_argc __attribute__((section("__DATA,__dm_keep")));
+ static int g_boot_ok;
+ 
++// The in-game Clock menu writes signed seconds here; hle_time.c re-reads it once a second.
++static void time_offset_env(void) {
++    NSString *doc = [NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES) firstObject];
++    if (!doc) return;
++    setenv("DM_TIME_OFFSET", [[doc stringByAppendingPathComponent:@"time_offset.txt"] fileSystemRepresentation], 0);
++}
++
+ __attribute__((used, visibility("default")))
+ const char *dm_glue_start_game(const char *const *argv, int argc, const void *game_image) {
+     if (argc < 2 || !game_image) return "The game's start arguments are incomplete.";
+     front_hud_env();   // before the early loading below can make a device (main.m's order)
++    time_offset_env();   // Documents/time_offset.txt, written by the in-game Clock menu
+     dm_set_game_image_header(game_image);
+     for (int i = 0; i < g_argc; i++) free(g_argv[i]);
+     free(g_argv);

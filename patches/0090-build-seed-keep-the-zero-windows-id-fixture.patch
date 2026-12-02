@@ -1,0 +1,30 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: seedds <seedds@gmail.com>
+Date: Wed, 2 Dec 2026 02:18:31 +0100
+Subject: [PATCH] build seed: keep the zero-Windows-ID fixture
+ DirEntry-compatible
+
+Upstream's seed validator now asks each entry for is_symlink before using its lstat identity. The test's zero-ID DirEntry stand-in must answer that too; the production fix is unchanged.
+
+Upstream-Status: pending
+Reason: Adapt the zero-Windows-directory-ID test fixture to upstream's added DirEntry.is_symlink check
+Issue: none
+
+---
+ dm/tools/tests/test_build_seed_gfx_api.py | 3 +++
+ 1 file changed, 3 insertions(+)
+
+diff --git a/dm/tools/tests/test_build_seed_gfx_api.py b/dm/tools/tests/test_build_seed_gfx_api.py
+index 0a351c7..0370bce 100644
+--- a/dm/tools/tests/test_build_seed_gfx_api.py
++++ b/dm/tools/tests/test_build_seed_gfx_api.py
+@@ -97,6 +97,9 @@ class BuildSeedGfxApiTests(unittest.TestCase):
+                 self.name = entry.name
+                 self.path = entry.path
+ 
++            def is_symlink(self):
++                return self._entry.is_symlink()
++
+             def stat(self, *, follow_symlinks=True):
+                 st = self._entry.stat(follow_symlinks=follow_symlinks)
+                 if stat.S_ISDIR(st.st_mode):

@@ -1,0 +1,59 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: paneiol <pane1029384756@gmail.com>
+Date: Sat, 28 Nov 2026 16:52:16 +0100
+Subject: [PATCH] romfs: cover Windows paths and reads without pread
+
+Upstream now normalizes Windows image-child paths, opens images in binary mode and falls back to positioned reads without pread. Keep the fork's regression coverage for those behaviours, adapted to upstream's descriptor-reuse reader.
+
+Upstream-Status: pending
+Reason: Regression coverage for Windows RomFS image-child paths and positioned reads without pread; the implementation is now upstream
+Issue: none
+
+---
+ dm/tools/tests/test_romfs_read.py | 21 +++++++++++++++++++++
+ 1 file changed, 21 insertions(+)
+
+diff --git a/dm/tools/tests/test_romfs_read.py b/dm/tools/tests/test_romfs_read.py
+index cdc9625..9acd551 100644
+--- a/dm/tools/tests/test_romfs_read.py
++++ b/dm/tools/tests/test_romfs_read.py
+@@ -4,11 +4,13 @@ import os
+ from pathlib import Path
+ import re
+ import shutil
++import stat
+ import struct
+ import subprocess
+ import sys
+ import tempfile
+ import unittest
++from types import SimpleNamespace
+ from unittest.mock import patch
+ import zipfile
+ 
+@@ -78,6 +80,25 @@ class ReadImage(unittest.TestCase):
+             romfs_image.pack(self.src, self.image)
+             self.assertEqual((self.virtual / 'a').read_bytes(), b'replaced')
+ 
++    def test_windows_separators_resolve_a_file_inside_an_image(self):
++        loaded = object()
++        windows_path = r'C:\game\b-test.img\data\file.json'
++        file_stat = SimpleNamespace(st_mode=stat.S_IFREG, st_ino=0, st_size=0, st_mtime_ns=0, st_ctime_ns=0)
++        with patch.object(romfs._os, 'sep', '\\'), \
++                patch.object(romfs._os, 'name', 'nt'), \
++                patch.object(romfs._os.path, 'abspath', side_effect=lambda p: p), \
++                patch.object(romfs._os, 'stat', return_value=file_stat), \
++                patch.object(romfs, '_image', return_value=loaded) as image:
++            resolved = romfs._resolve(windows_path)
++        self.assertEqual(resolved, (loaded, 'data/file.json'))
++        self.assertEqual(image.call_args.args[0], 'C:/game/b-test.img')
++
++    def test_readinto_without_pread_uses_the_readers_own_descriptor(self):
++        no_pread = SimpleNamespace(lseek=os.lseek, read=os.read, SEEK_SET=os.SEEK_SET, SEEK_CUR=os.SEEK_CUR)
++        with romfs.open(self.virtual / 'data/archive', 'rb') as f:
++            with patch.object(romfs, '_os', no_pread):
++                self.assertEqual(f.read(100), self.data[:100])
++
+     def test_scan_entries_answer_from_the_index_the_scan_found(self):
+         for parent in (self.image, self.image / 'data'):
+             with romfs.scandir(parent) as entries:

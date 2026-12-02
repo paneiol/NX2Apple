@@ -38,6 +38,9 @@ DM_MTL_MAX_CONCURRENT_COMPILE	switch	`=0` turns off `MTLDevice.shouldMaximizeCon
 DM_NO_BC_ASTC	switch	On GPUs without native BC support (`DM_TEST_NO_BC=1` or Apple8 and older): `all` (default) transcodes BC1-3 to ASTC 4x4 on the GPU (1 B/px), `bc1` transcodes BC1 only, `0` decompresses all BC formats to RGBA8/R8/RG8/RGB9E5/RGBA16F
 DM_NO_BC_ASTC_KEEP	switch	`=0` ignores a game profile's optional `bc3_keep_rgba8.tsv` exemption table so all packaged BC3 textures transcode to ASTC 4x4 on GPUs without native BC support
 DM_NO_BC_ASTC_KEEP_TABLE	path	`=<path>` overrides the path to `bc3_keep_rgba8.tsv` (BC3 textures kept as RGBA8 on GPUs without native BC support), used for A/B runs and tests
+DM_MODS	path	The Windows front end's mods folder: the engine applies its code mods before the rewrite and packs each mod's RomFS part into the app (`dm/tools/mod_apply.py`); the app reads `DM_MODS_DIR` at run time
+DM_MODS_ALLOW_CONFLICTS	switch	`=1` lets a code mod's IPS or pchtxt patch overwrite a word the rewriter changed or a registered cut, which would undo a platform fix (refused by default)
+DM_MODS_DIR	path	`=<dir>[:<dir>...]`: mods folders, each holding one subfolder per mod (`<mod>/romfs/...`, or the mod folder's own files when it has no `romfs/`). The iOS app sets it to `Documents/mods/<title ID>` plus the app's own `<App>/mods/<title ID>`; the `rom` mount layers every mod over `DM_ROMFS` in folder-name order, after any `DM_ROMFS_OVERLAY` roots (first root with a path wins)
 DM_NS_TAG	switch	`=<tag>` overrides the per-framework Objective-C class and Swift module namespace tag (`DmFw_<tag>_*` and `DmGame_<tag>`) passed to `gen_objc_namespace.py` and `xcodebuild` in `build_ipa.sh`
 DM_NVN_TEX_MIP_SKIP	player	`0` (Original, default), `1` (Recommended) or `2` (Smooth): skips the finest 1 or 2 mip levels of large block-compressed static 2D and 2D-array textures at upload time to reduce GPU memory and heat, while hardening any texture used in GPU copies or clears back to full size
 DM_OBSOLETE	path	Directory where the Mac host moves unused pipeline archive files (<DM_OBSOLETE>/<date time> <archive folder>/), and when unset the host deletes them
@@ -58,6 +61,7 @@ DM_STICK_DEADZONE_L	switch	`=1..50` sets a radial deadzone of that many percent 
 DM_STICK_DEADZONE_R	switch	`=1..50` the same for the right stick
 DM_TEST_NO_BC	test	`=1` forces the no-hardware-BC texture path (GPU BC1-3 -> ASTC 4x4 transcoding and BC4-7 decompression) on BC-capable GPUs for regression testing
 DM_TOUCH_HINT	player	Localized words for the iOS right-stick hint, shown once per launch when the 3D layout has room and no controller is connected. Empty disables the hint
+DM_TIME_OFFSET	path	File holding signed seconds added to the live user and network clocks, re-read at most once a second by hle_time.c; the in-game Clock menu writes `Documents/time_offset.txt`, and an empty or missing file restores real time
 DM_TOUCH_LAYOUT	player	The player's per-layout touch-control arrangement, encoded by the shell's touch layout editor. Invalid values keep the built-in positions
 DM_TOUCH_SIZE	player	iOS touch-control size: small, medium (default) or large. Controls move toward medium when the requested size does not fit
 DM_TOUCH_SIZE_PORTRAIT	player	iOS portrait touch-control size: small, medium or large. Unset inherits DM_TOUCH_SIZE

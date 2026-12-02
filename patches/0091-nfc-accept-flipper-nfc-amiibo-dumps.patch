@@ -1,0 +1,99 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: seedds <seedds@gmail.com>
+Date: Wed, 2 Dec 2026 02:23:44 +0100
+Subject: [PATCH] nfc: accept Flipper .nfc amiibo dumps
+
+Upstream's virtual NFC reader accepted only raw NTAG215 images. Parse the first 24 pages of a Flipper text dump into the same plain header, preserving its UID, model ID and application-area behaviour. t_nfc checks a Flipper dump scans under its file name. clang -fsyntax-only passes for hle_sdk16.c and t_nfc.c with the BOTW profile.
+
+Upstream-Status: pending
+Reason: Virtual amiibo: upstream's NFC scanner accepts raw dumps only; accept Flipper .nfc text dumps as well
+Issue: none
+
+---
+ dm/host/hle_sdk16.c   | 33 +++++++++++++++++++++++++++++----
+ dm/host/tests/t_nfc.c | 10 +++++++++-
+ 2 files changed, 38 insertions(+), 5 deletions(-)
+
+diff --git a/dm/host/hle_sdk16.c b/dm/host/hle_sdk16.c
+index 6d457d1..ff38d7f 100644
+--- a/dm/host/hle_sdk16.c
++++ b/dm/host/hle_sdk16.c
+@@ -249,7 +249,7 @@ HLE_FORCE("_ZN2nn3nfc12IsNfcEnabledEv", "NFC switched on or off (returns bool):
+ // amiibo at hand: the game's "touch an amiibo" screen appears as usual and cancelling leaves it, and operations that need a tag return "tag not found".
+ // GetState is the library's own state, as on Horizon: 0 until Initialize, 1 until Finalize. Breath of the Wild (main+0x128ec7c) and Tears of the Kingdom (main+0xca5200) call Initialize and attach their
+ // availability change event only when GetState is not 1; answering 1 before Initialize skipped the attach, and TotK's poll of that event (main+0x1fb991c) aborted in TryWaitSystemEvent (#613).
+-// A virtual amiibo (dm_amiibo_scan: the Mac window's Amiibo menu, DM_AMIIBO, DM_CTL "amiibo <file>") is a raw NTAG215 dump. Its UID, model block and write counter are plain and answered as they are.
++// A virtual amiibo (dm_amiibo_scan: the Mac window's Amiibo menu, DM_AMIIBO, DM_CTL "amiibo <file>") is a raw NTAG215 dump or its Flipper .nfc text form. Its UID, model block and write counter are plain and answered as they are.
+ // The owner, nickname and application area are encrypted with keys the host does not have: the host answers a registered amiibo owned by the default Mii, and keeps each amiibo's application
+ // area in <DM_SYSTEM_DIR>/host/amiibo/<UID>.area (empty until a game creates it, committed only by Create/Recreate/Flush). Open: reading a dump's own encrypted data (docs/reference/services.md)
+ #define NFP_RES(d) (115u | (uint32_t)(d) << 9)   // module 115 (nfp)
+@@ -317,13 +317,38 @@ static int nfp_area_save(void) {
+     g_tag.area_dirty = 0; return 0;
+ }
+ 
++// A Flipper .nfc is the same NTAG215 as text, one "Page N: XX XX XX XX" line per four bytes.
++// Only the plain first 24 pages are needed: the UID, the capability container and the model ID.
++static int nfp_flipper(FILE *f, uint8_t raw[0x60]) {
++    uint32_t seen = 0; char line[160];
++    rewind(f);
++    while (fgets(line, sizeof line, f)) {
++        int page; unsigned b0, b1, b2, b3; char extra;
++        if (sscanf(line, "Page %d: %x %x %x %x %c", &page, &b0, &b1, &b2, &b3, &extra) != 5) continue;
++        if (page < 0 || page >= 24 || b0 > 0xff || b1 > 0xff || b2 > 0xff || b3 > 0xff) continue;
++        if (seen & (1u << page)) return 0;
++        raw[page * 4] = (uint8_t)b0; raw[page * 4 + 1] = (uint8_t)b1;
++        raw[page * 4 + 2] = (uint8_t)b2; raw[page * 4 + 3] = (uint8_t)b3;
++        seen |= 1u << page;
++    }
++    return seen == 0xFFFFFF;
++}
++
+ int dm_amiibo_scan(const char *path) {
+     if (!path || !*path) return 0;
+     uint8_t raw[0x60]; FILE *f = fopen(path, "rb");
+     size_t n = f ? fread(raw, 1, sizeof raw, f) : 0; long size = 0;
+-    if (f) { fseek(f, 0, SEEK_END); size = ftell(f); fclose(f); }
+-    if (n != sizeof raw || size < 520 || size > 4096 || raw[0x0C] != 0xF1 || raw[0x0D] != 0x10 || raw[0x0E] != 0xFF || raw[0x0F] != 0xEE || raw[0x5B] != 0x02) {
+-        LOG("[RED] nfp: %s is not an amiibo dump (a raw NTAG215 image of 520 to 572 bytes)", path); return 0;
++    if (f) { fseek(f, 0, SEEK_END); size = ftell(f); }
++    int valid = n == sizeof raw && size >= 520 && size <= 4096 &&
++        raw[0x0C] == 0xF1 && raw[0x0D] == 0x10 && raw[0x0E] == 0xFF && raw[0x0F] == 0xEE && raw[0x5B] == 0x02;
++    if (!valid && f) {
++        memset(raw, 0, sizeof raw);
++        valid = nfp_flipper(f, raw) && raw[0x0C] == 0xF1 && raw[0x0D] == 0x10 &&
++            raw[0x0E] == 0xFF && raw[0x0F] == 0xEE && raw[0x5B] == 0x02;
++    }
++    if (f) fclose(f);
++    if (!valid) {
++        LOG("[RED] nfp: %s is not an amiibo dump (a raw NTAG215 image of 520 to 572 bytes, or a Flipper .nfc)", path); return 0;
+     }
+     uint64_t ev = 0;
+     pthread_mutex_lock(&g_nfp_mu);
+diff --git a/dm/host/tests/t_nfc.c b/dm/host/tests/t_nfc.c
+index 0e8f4f7..a8f6e53 100644
+--- a/dm/host/tests/t_nfc.c
++++ b/dm/host/tests/t_nfc.c
+@@ -118,7 +118,7 @@ int main(void) {
+         Result (*recreate_area)(const NfpDeviceHandle *, const uint8_t *) = forced(&hle_force_h_nfp_RecreateArea, "_ZN2nn3nfp23RecreateApplicationAreaERKNS0_12DeviceHandleERKNS0_25ApplicationAreaCreateInfoE");
+         Result (*get_area)(void *, uint64_t *, const NfpDeviceHandle *, uint64_t) = forced(&hle_force_h_nfp_GetArea, "_ZN2nn3nfp18GetApplicationAreaEPvPmRKNS0_12DeviceHandleEm");
+         Result (*set_area)(const NfpDeviceHandle *, const void *, uint64_t) = forced(&hle_force_h_nfp_SetArea, "_ZN2nn3nfp18SetApplicationAreaERKNS0_12DeviceHandleEPKvm");
+-        char root[512], sys[560], path[600], bad[600], name[128]; const char *tmp = getenv("TMPDIR");
++        char root[512], sys[560], path[600], bad[600], flipper[600], name[128]; const char *tmp = getenv("TMPDIR");
+         snprintf(root, sizeof root, "%s/t_nfc.%d", tmp && *tmp ? tmp : "/tmp", (int)getpid()); mkdir(root, 0755);
+         snprintf(sys, sizeof sys, "%s/sys", root);
+         unsetenv("DM_ROOT"); setenv("DM_SYSTEM_DIR", sys, 1);   // works with DM_SYSTEM_DIR alone (as on iOS, where DM_ROOT is unset)
+@@ -130,6 +130,14 @@ int main(void) {
+         FILE *f = fopen(path, "wb"); fwrite(dump, 1, sizeof dump, f); fclose(f);
+         snprintf(bad, sizeof bad, "%s/short.bin", root); f = fopen(bad, "wb"); fwrite(dump, 1, 100, f); fclose(f);
+         CHECK(dm_amiibo_scan(bad) == 0 && !dm_amiibo_name(name, sizeof name) && !name[0], "a file that is no amiibo dump is refused");
++        snprintf(flipper, sizeof flipper, "%s/LinkFlipper.nfc", root);
++        f = fopen(flipper, "wb");
++        fprintf(f, "Device type: NTAG215\n");
++        for (int page = 0; page < 24; page++)
++            fprintf(f, "Page %d: %02X %02X %02X %02X\n", page, dump[page * 4], dump[page * 4 + 1], dump[page * 4 + 2], dump[page * 4 + 3]);
++        fclose(f);
++        CHECK(dm_amiibo_scan(flipper) == 1 && dm_amiibo_name(name, sizeof name) && !strcmp(name, "LinkFlipper"), "a Flipper .nfc dump goes on the reader");
++        dm_amiibo_remove();
+         nfp_init();
+         NfpDeviceHandle h = {NFP_DEVICE_ID, {0}}; uint8_t out[0x100], ev_on[0x30] = {0}, ev_off[0x30] = {0};
+         CHECK(attach_act(ev_on, &h) == RES_OK && attach_deact(ev_off, &h) == RES_OK, "activate and deactivate events attach");

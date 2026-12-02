@@ -329,6 +329,21 @@ class TestBuildSeedCache(unittest.TestCase):
         cands_linked = build_seed_cache.prefill_candidates(tid, out_dir)
         self.assertEqual(len([p for p in cands_linked if p.suffix == '.img']), 1)
 
+    def test_find_romfs_candidates_includes_sanitized_archive_folder(self):
+        out_dir = self.root / 'out'
+        tid = '01007EF00011E000'
+        archive = out_dir / 'games' / 'The Legend of Zelda Breath of the Wild'
+        archive.mkdir(parents=True)
+        (archive / '.titleid').write_text(tid + '\n', encoding='utf-8')
+        image = archive / 'The Legend of Zelda Breath of the Wild.img'
+        image.write_bytes(b'img')
+        image.with_name(image.name + '.id').write_text('{"title": "01007ef00011e000"}\n', encoding='utf-8')
+
+        cands = build_seed_cache.find_romfs_candidates(
+            tid, out_dir, game_name='The Legend of Zelda: Breath of the Wild', work_dir=self.root / 'work'
+        )
+        self.assertIn(image, cands)
+
     def test_trailer_action_logic(self):
         # 1. No trailer -> 'append'
         self.assertEqual(build_seed_cache.trailer_action(None, 'nvn', '1111'), 'append')
@@ -942,6 +957,47 @@ class TestModelFastRefreshAndTrailer(unittest.TestCase):
             self.assertFalse(st['valid'])
             self.assertTrue(st['needs_adopt'])
             self.assertEqual(st['work_dir'], str(work_dir))
+
+    def test_start_fast_refresh_shared_passes_archived_romfs_from(self):
+        m = self.m
+        tid = '01007EF00011E000'
+        seed_root = self.root / 'seeds'
+        seed_root.mkdir()
+        archive = Path(m.out_dir, 'games', 'The Legend of Zelda Breath of the Wild')
+        archive.mkdir(parents=True)
+        (archive / '.titleid').write_text(tid + '\n', encoding='utf-8')
+        image = archive / 'The Legend of Zelda Breath of the Wild.img'
+        image.touch()
+        image.with_name(image.name + '.id').write_text('{"title": "01007ef00011e000"}\n', encoding='utf-8')
+        template = self.root / 'template'
+        template.mkdir()
+        (template / 'DmShell').touch()
+        executed_cmd = []
+
+        def fake_popen(cmd, **kwargs):
+            executed_cmd.extend(cmd)
+            proc = mock.MagicMock()
+            proc.stdout = iter([])
+            proc.returncode = 0
+            return proc
+
+        def inline_thread(*, target, daemon):
+            return mock.MagicMock(start=target)
+
+        with mock.patch('nspb_qt.build_seed_cache.supports_build_seed', return_value=True), \
+                mock.patch('nspb_qt.build_seed_cache.default_seed_root', return_value=seed_root), \
+                mock.patch('nspb_qt.build_seed_cache.inspect_seed', return_value={'valid': True, 'path_type': 'A'}), \
+                mock.patch.object(m, 'supports_shell_framework', return_value=True), \
+                mock.patch.object(m, 'pack_archive', return_value=(True, '')), \
+                mock.patch('nspb_qt.win.shell_export.find_shell_template', return_value=template), \
+                mock.patch('subprocess.Popen', side_effect=fake_popen), \
+                mock.patch('threading.Thread', side_effect=inline_thread):
+            m.ipa_kind = 'shared'
+            m.start_fast_refresh(tid, game_name='The Legend of Zelda: Breath of the Wild')
+
+        self.assertIn('--shell-framework', executed_cmd)
+        self.assertIn('--romfs-from', executed_cmd)
+        self.assertIn(str(image), executed_cmd)
 
     def test_start_fast_refresh_mac_app_passes_romfs_from(self):
         m = self.m

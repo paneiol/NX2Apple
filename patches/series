@@ -43,3 +43,12 @@
 0082-host-nfc-use-nx2apple-as-the-default-amiibo-nick.patch
 0083-ios-add-in-game-amiibo-bin-picker-and-remove-men.patch
 0084-mac-localize-game-menus-across-10-languages-and.patch
+0085-add-mods-support-dm-mods-dir-overlay-mod-apply-t.patch
+0086-mods-apply-only-the-pchtxt-of-the-game-s-own-bui.patch
+0087-shared-fonts-accept-a-windows-ttc-source-font.patch
+0088-build-seed-do-not-mistake-zero-windows-directory.patch
+0089-romfs-cover-windows-paths-and-reads-without-prea.patch
+0090-build-seed-keep-the-zero-windows-id-fixture.patch
+0091-nfc-accept-flipper-nfc-amiibo-dumps.patch
+0092-time-add-a-live-day-offset-for-daily-game-limits.patch
+0093-ios-expose-direct-amiibo-scans-and-the-live-cloc.patch
