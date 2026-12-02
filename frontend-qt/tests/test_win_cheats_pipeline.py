@@ -103,10 +103,14 @@ class WinCheatsPackagingTests(unittest.TestCase):
         self.assertIn('nspb_amiibo_submenu', src)
         self.assertIn('DM_AMIIBO_MENU_TEXT', src)
         self.assertIn('DmAmiiboAlertText', src)
+        self.assertIn('nspb_amiibo_documents_menu', src)
+        self.assertIn('nspb_time_submenu', src)
+        self.assertIn('DM_TIME_OFFSET', src)
         required_externs = (
             'dm_menu_has_nfp',
             'dm_menu_amiibo_name',
             'dm_menu_amiibo_remove',
+            'dm_menu_amiibo_scan',
             'dm_menu_amiibo_pick',
         )
         for sym in required_externs:

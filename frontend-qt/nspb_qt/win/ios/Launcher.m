@@ -629,7 +629,9 @@ typedef struct {
 extern bool dm_menu_has_nfp(void);
 extern bool dm_menu_amiibo_name(char *out, int cap);
 extern void dm_menu_amiibo_remove(void);
+extern int dm_menu_amiibo_scan(const char *path);
 extern void dm_menu_amiibo_pick(const DmAmiiboAlertText *text);
+extern void dm_menu_present_view_controller(void *view_controller);
 #endif
 
 static NSString *nspb_menu_json_text(const char *env_name, NSString *key, NSString *fallback) {
@@ -654,7 +656,7 @@ static void nspb_amiibo_pick(void) {
     NSString *activeTitle = nspb_amiibo_menu_text(@"alreadyActiveTitle", @"Amiibo already on the reader");
     NSString *activeMsg = nspb_amiibo_menu_text(@"alreadyActiveMessage", @"Remove the current amiibo or wait for the game to finish reading it before scanning another.");
     NSString *invalidTitle = nspb_amiibo_menu_text(@"invalidFileTitle", @"Not an amiibo dump");
-    NSString *invalidMsg = nspb_amiibo_menu_text(@"invalidFileMessage", @"The file is not a raw amiibo image (a .bin of 520 to 572 bytes).");
+    NSString *invalidMsg = nspb_amiibo_menu_text(@"invalidFileMessage", @"The file is not a raw amiibo image (a .bin of 520 to 572 bytes) or a Flipper .nfc dump.");
     NSString *unreadTitle = nspb_amiibo_menu_text(@"unreadableTitle", @"Could not open file");
     NSString *unreadMsg = nspb_amiibo_menu_text(@"unreadableMessage", @"The selected file could not be read from Files.");
     NSString *okTitle = nspb_amiibo_menu_text(@"ok", @"OK");
@@ -668,6 +670,45 @@ static void nspb_amiibo_pick(void) {
         .ok_title = okTitle.UTF8String,
     };
     dm_menu_amiibo_pick(&payload);
+}
+
+// A direct alternative to the Files picker: everything already in Documents/amiibo. The host
+// accepts raw .bin and Flipper .nfc dumps; selecting one calls the same scanner as the picker.
+static UIMenu *nspb_amiibo_documents_menu(void) {
+    NSString *doc = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES)[0];
+    NSString *folder = [doc stringByAppendingPathComponent:@"amiibo"];
+    NSArray<NSString *> *entries = [NSFileManager.defaultManager contentsOfDirectoryAtPath:folder error:nil];
+    NSMutableArray<NSString *> *files = [NSMutableArray array];
+    for (NSString *name in entries) {
+        NSString *ext = name.pathExtension.lowercaseString;
+        if ([ext isEqualToString:@"bin"] || [ext isEqualToString:@"nfc"])
+            [files addObject:[folder stringByAppendingPathComponent:name]];
+    }
+    [files sortUsingComparator:^NSComparisonResult(NSString *a, NSString *b) {
+        return [a.lastPathComponent localizedCaseInsensitiveCompare:b.lastPathComponent];
+    }];
+    if (!files.count) return nil;
+    char active[128] = {0};
+    dm_menu_amiibo_name(active, (int)sizeof active);
+    NSString *activeName = active[0] ? [NSString stringWithUTF8String:active] : @"";
+    NSMutableArray<UIMenuElement *> *children = [NSMutableArray array];
+    for (NSString *path in files) {
+        NSString *name = path.lastPathComponent.stringByDeletingPathExtension;
+        UIAction *a = [UIAction actionWithTitle:name image:nil identifier:nil handler:^(__kindof UIAction *__unused act) {
+            int rc = dm_menu_amiibo_scan(path.fileSystemRepresentation);
+            if (rc == 1) return;
+            NSString *title = rc == -1 ? nspb_amiibo_menu_text(@"alreadyActiveTitle", @"Amiibo already on the reader")
+                                       : nspb_amiibo_menu_text(@"invalidFileTitle", @"Not an amiibo dump");
+            NSString *message = rc == -1 ? nspb_amiibo_menu_text(@"alreadyActiveMessage", @"Remove the current amiibo or wait for the game to finish reading it before scanning another.")
+                                         : nspb_amiibo_menu_text(@"invalidFileMessage", @"The file is not a raw amiibo image (a .bin of 520 to 572 bytes) or a Flipper .nfc dump.");
+            UIAlertController *alert = [UIAlertController alertControllerWithTitle:title message:message preferredStyle:UIAlertControllerStyleAlert];
+            [alert addAction:[UIAlertAction actionWithTitle:nspb_amiibo_menu_text(@"ok", @"OK") style:UIAlertActionStyleDefault handler:nil]];
+            dm_menu_present_view_controller((__bridge void *)alert);
+        }];
+        a.state = [name isEqualToString:activeName] ? UIMenuElementStateOn : UIMenuElementStateOff;
+        [children addObject:a];
+    }
+    return [UIMenu menuWithTitle:@"From Documents/amiibo" image:nil identifier:nil options:0 children:children];
 }
 
 static NSArray<UIMenuElement *> *nspb_build_amiibo_elements(void) {
@@ -692,7 +733,10 @@ static NSArray<UIMenuElement *> *nspb_build_amiibo_elements(void) {
         removeAct = [UIAction actionWithTitle:noneTitle image:nil identifier:nil handler:^(__kindof UIAction *__unused act) {}];
         removeAct.attributes = UIMenuElementAttributesDisabled;
     }
-    return @[scan, removeAct];
+    NSMutableArray<UIMenuElement *> *items = [NSMutableArray arrayWithObjects:scan, removeAct, nil];
+    UIMenu *documents = nspb_amiibo_documents_menu();
+    if (documents) [items addObject:documents];
+    return items;
 }
 
 static UIMenu *nspb_amiibo_submenu(void) {
@@ -702,6 +746,43 @@ static UIMenu *nspb_amiibo_submenu(void) {
         done(nspb_build_amiibo_elements());
     }];
     return [UIMenu menuWithTitle:title image:nil identifier:nil options:0 children:@[def]];
+}
+
+// The host reads this file once a second (hle_time.c). Advancing the user clock also advances
+// the date BOTW writes into a save; Real time clears the offset without restarting the game.
+static NSString *nspb_time_offset_path(void) {
+    const char *env = getenv("DM_TIME_OFFSET");
+    if (env && *env) return [NSString stringWithUTF8String:env];
+    NSString *doc = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES)[0];
+    return [doc stringByAppendingPathComponent:@"time_offset.txt"];
+}
+static long long nspb_time_offset(void) {
+    NSString *text = [NSString stringWithContentsOfFile:nspb_time_offset_path() encoding:NSUTF8StringEncoding error:nil] ?: @"";
+    return strtoll(text.UTF8String, NULL, 0);
+}
+static void nspb_time_offset_set(long long value) {
+    NSString *text = value ? [NSString stringWithFormat:@"%lld\n", value] : @"";
+    [text writeToFile:nspb_time_offset_path() atomically:YES encoding:NSUTF8StringEncoding error:nil];
+}
+static UIMenu *nspb_time_submenu(void) {
+    long long offset = nspb_time_offset();
+    NSString *current = @"Real time";
+    if (offset && offset % 86400 == 0)
+        current = [NSString stringWithFormat:@"%+lld day%@", offset / 86400, llabs(offset / 86400) == 1 ? @"" : @"s"];
+    else if (offset)
+        current = [NSString stringWithFormat:@"%+lld seconds", offset];
+    UIAction *real = [UIAction actionWithTitle:@"Real time" image:nil identifier:nil handler:^(__kindof UIAction *__unused act) {
+        nspb_time_offset_set(0);
+    }];
+    real.state = offset ? UIMenuElementStateOff : UIMenuElementStateOn;
+    UIAction *next = [UIAction actionWithTitle:@"+1 day" image:nil identifier:nil handler:^(__kindof UIAction *__unused act) {
+        nspb_time_offset_set(nspb_time_offset() + 86400);
+    }];
+    UIAction *previous = [UIAction actionWithTitle:@"-1 day" image:nil identifier:nil handler:^(__kindof UIAction *__unused act) {
+        nspb_time_offset_set(nspb_time_offset() - 86400);
+    }];
+    return [UIMenu menuWithTitle:[NSString stringWithFormat:@"Clock — %@", current]
+                           image:nil identifier:nil options:0 children:@[real, next, previous]];
 }
 
 static UIMenu *nspb_cheats_submenu(void) {
@@ -866,6 +947,7 @@ static NSArray<UIMenuElement *> *nspb_game_menu_items(void) {
     if (amiiboMenu) {
         [items addObject:[UIMenu menuWithTitle:@"" image:nil identifier:nil options:UIMenuOptionsDisplayInline children:@[amiiboMenu]]];
     }
+    [items addObject:[UIMenu menuWithTitle:@"" image:nil identifier:nil options:UIMenuOptionsDisplayInline children:@[nspb_time_submenu()]]];
     UIMenu *cheatsMenu = nspb_cheats_submenu();
     if (cheatsMenu) {
         [items addObject:[UIMenu menuWithTitle:@"" image:nil identifier:nil options:UIMenuOptionsDisplayInline children:@[cheatsMenu]]];
