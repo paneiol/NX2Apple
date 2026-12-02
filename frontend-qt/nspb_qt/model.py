@@ -323,6 +323,7 @@ class Model(QObject):
         self.update_path = ''
         self.dlc_paths: list[str] = []
         self.keys_path = ''
+        self.mods_path = str(self.settings.value('modsPath', '') or '')
         saved_upstream = self.settings.value('buildUpstream', 'nxnative', type=str)
         self.s2arm_path = self.settings.value('s2armPath', '', type=str)
         if not s2arm_builder.is_usable_tree(self.s2arm_path):
@@ -3765,6 +3766,9 @@ class Model(QObject):
                 else:
                     env.pop('DM_FULL_ROMFS', None)
                     env.pop('DM_COPY_ROMFS', None)
+                if self.mods_path:
+                    env['DM_MODS'] = self.mods_path
+                    env['DM_TITLE_ID'] = tid
                 droot = pu.dotnet_root(dotnet_path) if dotnet_ok else None
                 if droot:
                     env['DOTNET_ROOT'] = droot
@@ -4534,6 +4538,9 @@ class Model(QObject):
             else:
                 env.pop('DM_FULL_ROMFS', None)
                 env.pop('DM_COPY_ROMFS', None)
+            if self.mods_path:
+                env['DM_MODS'] = self.mods_path
+                env['DM_TITLE_ID'] = self.build_key
             droot = pu.dotnet_root(self.dotnet_path) if self.dotnet_ok else None
             if droot:
                 env['DOTNET_ROOT'] = droot

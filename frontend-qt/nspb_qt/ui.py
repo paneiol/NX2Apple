@@ -2916,7 +2916,7 @@ class MainWindow(QMainWindow):
         game_lay.setContentsMargins(18, 13, 18, 13)
         self.mods_game_label = QLabel(self.m.t('mods.game'))
         game_lay.addWidget(self.mods_game_label)
-        self.mods_game_combo = QComboBox()
+        self.mods_game_combo = LauncherComboBox()
         self.mods_game_combo.setMinimumWidth(280)
         self.mods_game_combo.currentIndexChanged.connect(self._mods_selection_changed)
         game_lay.addWidget(self.mods_game_combo, 1)
@@ -3873,8 +3873,8 @@ class MainWindow(QMainWindow):
 
         # Navigation bar texts
         self.nav_seg.set_items(
-            [('library', t('nav.library')), ('builds', t('nav.builds'))],
-            selected=self._current_page if self._current_page in ('library', 'builds') else '',
+            [('library', t('nav.library')), ('builds', t('nav.builds')), ('mods', t('nav.mods'))],
+            selected=self._current_page if self._current_page in ('library', 'builds', 'mods') else '',
         )
         self.settings_btn.setToolTip(t('nav.settings'))
         self.settings_btn.setAccessibleName(t('nav.settings'))
@@ -4677,6 +4677,12 @@ class MainWindow(QMainWindow):
                 self, self.m.t('data.keys'), start, 'Keys (prod.keys *.keys *);;All files (*)')
             if f:
                 self.m.keys_path = f
+        elif key == 'mods':
+            d = QFileDialog.getExistingDirectory(self, self.m.t('mods.folder'), self.m.mods_path or start)
+            if d:
+                self.m.mods_path = d
+                self.m.settings.setValue('modsPath', d)
+                self._mods_last_note = ''
         elif multi:
             fs, _ = QFileDialog.getOpenFileNames(
                 self, self.m.t('data.dlc'), start, 'Switch dumps (*.nsp *.xci *.nsz *.xcz)')
@@ -4694,6 +4700,8 @@ class MainWindow(QMainWindow):
                 self.m.leave_game_folder()
                 setattr(self.m, f'{key}_path', f)
         self._refresh_inputs()
+        if key == 'mods':
+            self._refresh_mods_page()
 
     def _clear_input(self, key: str) -> None:
         if key == 'base' and (self.m.game_folder is not None or self.m.game_folder_problem):
