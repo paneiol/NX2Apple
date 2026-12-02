@@ -832,6 +832,11 @@ def patch(mod: ModuleType, repo: Path, *, j: int | None = None) -> None:
                 plan = mod_apply.prepare(exe_dir, mods_folder, title, modules, log=say)
             except (mod_apply.ModError, OSError, ValueError) as e:
                 raise BuildError(f'mods: {e}') from None
+            if plan.added:
+                env['DM_MODS_ADDED'] = os.environ['DM_MODS_ADDED'] = ' '.join(plan.added)
+            else:
+                env.pop('DM_MODS_ADDED', None)
+                os.environ.pop('DM_MODS_ADDED', None)
             res = _orig_rewrite(py_, repo_, plan.exe_dir, out, env, logs, g, provisional, *a, **kw)
             try:
                 mod_apply.apply(plan, out, log=say,

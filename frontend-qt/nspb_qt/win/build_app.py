@@ -1083,6 +1083,9 @@ def main(argv: list[str] | None = None) -> int:
     mods = (prof.modules_in(patched)
             if hasattr(prof, 'modules_in') and prof.modules_in(patched)
             else gp('modules').split())
+    for added in env.get('DM_MODS_ADDED', '').split():
+        if added not in mods:
+            mods.append(added)
     marker = gp('romfs_marker')
 
     # --- inputs, checked with the same wording as build_ipa.sh
@@ -1317,6 +1320,11 @@ def main(argv: list[str] | None = None) -> int:
     t(f'launcher: {launcher}')
     if env.get('DM_ENV_FILE'):
         shutil.copy2(env['DM_ENV_FILE'], dmres / 'env.txt')
+    if env.get('DM_MODS_ADDED'):
+        # The host's module list is otherwise limited to the profile's build rows. Carry the
+        # full-NSO additions into the app so main.c loads the modules gen_embed.py embedded.
+        with open(dmres / 'env.txt', 'a', encoding='utf-8') as env_file:
+            env_file.write(f"DM_MODS_ADDED={env['DM_MODS_ADDED']}\n")
 
     framework_only = env.get('DM_FRAMEWORK_ONLY') or ''
     fw_name = (env.get('DM_FRAMEWORK_NAME') or '').strip()
