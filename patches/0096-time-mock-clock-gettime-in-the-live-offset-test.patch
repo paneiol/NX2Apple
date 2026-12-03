@@ -1,0 +1,39 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: seedds <seedds@gmail.com>
+Date: Thu, 3 Dec 2026 17:32:13 +0100
+Subject: [PATCH] time: mock clock_gettime in the live-offset test
+
+h_time_timespec() reads clock_gettime(CLOCK_REALTIME), which the test left real, so under a real host date its seconds never matched the test wall clock. Mock clock_gettime as well, from the same fixed wall and steady values, so every clock the host reads follows the test.
+
+Upstream-Status: pending
+Reason: Mock clock_gettime in the live-offset time test so the C-library clock follows the fixed test clock
+Issue: none
+
+---
+ dm/host/tests/t_time.c | 9 +++++++++
+ 1 file changed, 9 insertions(+)
+
+diff --git a/dm/host/tests/t_time.c b/dm/host/tests/t_time.c
+index 3e655f1..a6e12b9 100644
+--- a/dm/host/tests/t_time.c
++++ b/dm/host/tests/t_time.c
+@@ -17,10 +17,19 @@ static time_t test_time(time_t *out) {
+     if (out) *out = seconds;
+     return seconds;
+ }
++static int test_clock_gettime(clockid_t clock, struct timespec *out) {
++    if (!test_wall_ns) return clock_gettime(clock, out);
++    uint64_t ns = clock == CLOCK_REALTIME ? test_wall_ns : test_steady_ns;
++    out->tv_sec = ns / 1000000000ull;
++    out->tv_nsec = ns % 1000000000ull;
++    return 0;
++}
+ #define clock_gettime_nsec_np test_clock_gettime_nsec_np
++#define clock_gettime test_clock_gettime
+ #define time test_time
+ #include "../hle_time.c"
+ #undef time
++#undef clock_gettime
+ #undef clock_gettime_nsec_np
+ 
+ uint64_t guest_ns(void) { return test_wall_ns ? test_guest_ns : clock_gettime_nsec_np(CLOCK_MONOTONIC); }

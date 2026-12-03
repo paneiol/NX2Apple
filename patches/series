@@ -54,3 +54,4 @@
 0093-ios-expose-direct-amiibo-scans-and-the-live-cloc.patch
 0094-mods-carry-full-nsos-that-add-a-module.patch
 0095-build-seed-keep-file-sizes-from-direntry-stat.patch
+0096-time-mock-clock-gettime-in-the-live-offset-test.patch
