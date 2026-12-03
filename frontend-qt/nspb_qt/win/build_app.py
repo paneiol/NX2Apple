@@ -779,7 +779,9 @@ def shader_lib_real_path(repo: Path, lib: Path) -> Path:
 
 def _copy_patched_tables(patched: Path, dmres: Path) -> None:
     """Copy rewriter tables and optional offline-baked iOS cheat artifacts into `dm/`."""
-    for pat in ('*.fixups.tsv', '*.gates.tsv', '*.cuts.tsv', '*.obs.tsv'):
+    # <module>.changed.tsv is what the host's code writes check (code_write.h dm_changed_load):
+    # without it an exlaunch plugin's hooks into main and every cheat that writes text are refused.
+    for pat in ('*.fixups.tsv', '*.gates.tsv', '*.cuts.tsv', '*.obs.tsv', '*.changed.tsv'):
         for f in patched.glob(pat):
             if f.is_file() and not f.is_symlink():
                 shutil.copy2(f, dmres)

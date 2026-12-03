@@ -1,0 +1,42 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: seedds <seedds@gmail.com>
+Date: Thu, 3 Dec 2026 20:24:31 +0100
+Subject: [PATCH] mods: leave added code modules out on iOS
+
+On iOS the modules are sections of the signed framework, so an exlaunch plugin's hooks into main cannot be written and the plugin aborts in its DT_INIT (BatchCooking's subsdk9 at exl::hook::Initialize, the 0x6969696900000000 abort store). Apply the same platform limit dm_exl_mod_modules already applies to a mod overlay's code plugins: load no code and say why; the mod's RomFS files still apply. On the Mac the same module still loads.
+
+Upstream-Status: pending
+Reason: Refuse added exlaunch code modules on iOS, where signed code pages make their hooks impossible and the plugin aborts at init
+Issue: none
+
+---
+ dm/host/main.c | 9 +++++++++
+ 1 file changed, 9 insertions(+)
+
+diff --git a/dm/host/main.c b/dm/host/main.c
+index 9a2ff96..8b86a32 100644
+--- a/dm/host/main.c
++++ b/dm/host/main.c
+@@ -149,6 +149,14 @@ static void host_preload(int argc, char **argv) {
+     // in the app's dm/env.txt). It is embedded by gen_embed.py like the profile's own modules.
+     const char *added = getenv("DM_MODS_ADDED");
+     if (added && *added) {
++#if TARGET_OS_IPHONE
++        // The same platform limit dm_exl_mod_modules applies to a mod overlay's code plugins: on iOS the
++        // modules are sections of the signed framework (loader.c remap_at, copy=FALSE), so a plugin's hooks
++        // into main cannot be written (code_write.h dm_code_alias_map) and the plugin aborts in its DT_INIT
++        // (BatchCooking's subsdk9: exl::hook::Initialize / HookFailed, the 0x6969696900000000 abort store).
++        // Load no code; the mod's RomFS files still apply. On the Mac the same module works.
++        LOG("[RED] mods: added modules %s left out: mod code plugins are not supported on iOS (signed code pages)", added);
++#else
+         char *copy = strdup(added);
+         for (char *name = strtok(copy, " "); name; name = strtok(NULL, " ")) {
+             int seen = 0;
+@@ -156,6 +164,7 @@ static void host_preload(int argc, char **argv) {
+             if (!seen && n < argc + DM_PROF_MAX_MOD + 8) names[n++] = name;
+         }
+         LOG("mods: added modules %s", added);
++#endif
+     }
+     n = dm_exl_mod_modules(names, n, 8);   // prepared code plugins of enabled mods (DM_ROMFS_OVERLAY, Mac only)
+     load_modules(argv[1], names, n);

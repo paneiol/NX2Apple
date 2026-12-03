@@ -55,3 +55,4 @@
 0094-mods-carry-full-nsos-that-add-a-module.patch
 0095-build-seed-keep-file-sizes-from-direntry-stat.patch
 0096-time-mock-clock-gettime-in-the-live-offset-test.patch
+0097-mods-leave-added-code-modules-out-on-ios.patch
