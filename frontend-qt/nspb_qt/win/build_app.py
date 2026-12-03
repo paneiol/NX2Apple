@@ -961,8 +961,14 @@ def build_pso_archive(repo: Path, w: Path, game: str, gd: Path, gp, gfx: str,
         '--work', str(w / 'build/ios/pso/work'),
         '--gpu', gpus,
     ]
-    if env.get('DM_PSO_IOS_MIN'):
-        cmd += ['--os-min', env['DM_PSO_IOS_MIN']]
+    # metal-tt only accepts the deployment targets its own toolchain knows. The Windows
+    # Metal Developer Tools can be older than the downloaded SDK (an SDK 27.2 beside
+    # metal-tt 6.2 refuses applegpu_g18p for iOS 27.0: "Architectures not supported for
+    # deployment target"), so ask for the app's own minimum rather than the SDK's major
+    # version. The app installs on that minimum, so its bases can too.
+    os_min = env.get('DM_PSO_IOS_MIN') or tc.setting('ios_deployment', IOS_DEPLOYMENT)
+    if os_min:
+        cmd += ['--os-min', os_min]
     r = subprocess.run(cmd, env=dict(env), capture_output=True, text=True,
                        encoding='utf-8', errors='replace')
     for ln in (r.stdout + '\n' + r.stderr).splitlines():

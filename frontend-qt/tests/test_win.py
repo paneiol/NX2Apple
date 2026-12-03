@@ -9412,5 +9412,52 @@ class WindowsIosPackagerParityTest(unittest.TestCase):
             self.assertEqual(r.returncode, 0, r.stderr)
 
 
+class PipelineArchiveOsMinTest(unittest.TestCase):
+    """`build_pso_archive` asks metal-tt for a deployment target its toolchain supports."""
+
+    def _command(self, env: dict[str, str], setting) -> list[str]:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            game_dir = root / 'game'
+            game_dir.mkdir()
+            (game_dir / 'shader_pairs.tsv').write_text('', encoding='utf-8')
+            work = root / 'work'
+            calls: list[list[str]] = []
+
+            def fake_run(cmd, **_kw):
+                calls.append([str(c) for c in cmd])
+                (work / 'build/ios/pso/bundle').mkdir(parents=True, exist_ok=True)
+                return subprocess.CompletedProcess(cmd, 0, '', '')
+
+            def fake_gp(key, default=None):
+                return {'pso_mtl4': 'on', 'pso_gpu': 'g18p'}.get(key, default)
+
+            with (
+                mock.patch.object(build_app.subprocess, 'run', side_effect=fake_run),
+                mock.patch.object(build_app.pbc, 'clean_pso_batches', lambda *_a, **_kw: None),
+                mock.patch.object(build_app.tc, 'setting', side_effect=setting),
+            ):
+                build_app.build_pso_archive(root, work, 'GAME', game_dir, fake_gp, 'nvn',
+                                            root / 'msl', 'v1', env)
+            self.assertEqual(len(calls), 1)
+            return calls[0]
+
+    def test_default_os_min_is_the_app_deployment_not_the_sdk_version(self) -> None:
+        # The Windows Metal tools can be older than the downloaded SDK: metal-tt 6.2
+        # refused applegpu_g18p for iOS 27.0 ("Architectures not supported for
+        # deployment target"). The app itself installs on IOS_DEPLOYMENT, so its
+        # pipeline archive must be built for that version.
+        cmd = self._command({'DM_PSO_IOS_MIN': ''},
+                            lambda key, default=None: '26.0' if key == 'ios_deployment' else default)
+        self.assertEqual(cmd[cmd.index('--os-min') + 1], '26.0')
+
+    def test_dm_pso_ios_min_overrides_the_deployment(self) -> None:
+        def unused(*_a, **_kw):
+            raise AssertionError('DM_PSO_IOS_MIN must not consult ios_deployment')
+
+        cmd = self._command({'DM_PSO_IOS_MIN': '25.0'}, unused)
+        self.assertEqual(cmd[cmd.index('--os-min') + 1], '25.0')
+
+
 if __name__ == '__main__':
     unittest.main(verbosity=2)
