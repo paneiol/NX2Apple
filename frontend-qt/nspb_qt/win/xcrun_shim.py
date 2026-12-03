@@ -350,6 +350,60 @@ def _run_metal_staged(sdk: str, tool: str, exe: Path, rest: list[str]) -> int:
         return _execute_in(Path(td))
 
 
+def _stage_metal_tt(rest: list[str], td_path: Path) -> tuple[list[str], Path | None]:
+    """Copy metal-tt's script into a space-free folder and name its output locally there.
+
+    `metal-tt.exe` splits its command-line paths on spaces: given the offline pipeline archive's
+    work folder ("...\\The Legend of Zelda ...\\pso\\work\\..."), it stops at `Cannot read
+    'C:\\...\\The'` before reading a single pipeline, so the archive is skipped and every base is
+    compiled on the device at first start. The script's own library paths are read by air-nt from
+    the JSON, not by that parser, so only these two arguments need staging. `-o`'s target is
+    returned so the caller can move the archive back.
+    """
+    out_idx = rest.index('-o') if '-o' in rest else -1
+    out_target = Path(rest[out_idx + 1]).resolve() if 0 <= out_idx < len(rest) - 1 else None
+    staged: list[str] = []
+    n = 0
+    i = 0
+    while i < len(rest):
+        if i == out_idx:
+            i += 2   # '-o' and its path; added back below with a local name
+            continue
+        a = rest[i]
+        if not a.startswith('-') and a.endswith('.mtl4-json') and Path(a).is_file():
+            local = f'in_{n}.mtl4-json'
+            n += 1
+            shutil.copyfile(a, td_path / local)
+            staged.append(local)
+        else:
+            staged.append(a)
+        i += 1
+    if out_target is not None:
+        staged.extend(['-o', 'out.mtl4a'])
+    return staged, out_target
+
+
+def _run_metal_tt_staged(exe: Path, rest: list[str]) -> int:
+    """Run metal-tt (`_stage_metal_tt`) with its temporaries in the same space-free folder."""
+    with tc.ascii_temp_dir('nspb-metal-tt-') as td:
+        td_path = Path(td)
+        staged, out_target = _stage_metal_tt(rest, td_path)
+        env = dict(os.environ, TMPDIR=td, TEMP=td, TMP=td)
+        try:
+            r = subprocess.run([str(exe), *staged], cwd=td, env=env)
+        except OSError as e:
+            _die(f'cannot start {exe}: {e}')
+        if r.returncode != 0:
+            return r.returncode
+        if out_target is not None:
+            produced = td_path / 'out.mtl4a'
+            if not produced.is_file():
+                _die('metal-tt wrote no archive')
+            out_target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.move(str(produced), str(out_target))
+        return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     sdk = 'macosx'
     a = list(sys.argv[1:] if argv is None else argv)
@@ -390,6 +444,12 @@ def main(argv: list[str] | None = None) -> int:
     elif tool == 'metallib':
         if '-o' in rest and any(_needs_staging(x) for x in rest):
             return _run_metal_staged(sdk, tool, exe, rest)
+    elif tool == 'metal-tt':
+        # metal-tt reads its script and writes its archive from command-line paths, which it
+        # splits on spaces; stage both when either holds one (the pipeline archive's work folder
+        # usually does, being under the game's folder).
+        if any(_needs_staging(x) for x in rest):
+            return _run_metal_tt_staged(exe, rest)
     elif tool == 'clang':
         rest = clang_args(rest)
     try:

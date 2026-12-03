@@ -403,6 +403,39 @@ class MetalArgsTest(unittest.TestCase):
             with mock.patch.object(tc, 'metal_dir', return_value=root):
                 self.assertIsNone(xcrun_shim.find('iphoneos', 'metal-tt'))
 
+    def test_metal_tt_stages_a_script_path_with_spaces(self) -> None:
+        # metal-tt.exe splits command-line paths on spaces ("Cannot read 'C:\\...\\The'"), which
+        # stopped every offline pipeline archive whose game folder had a space in its name. The
+        # script (and the archive output) must move to a space-free folder with plain names.
+        from nspb_qt.win import xcrun_shim
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            work = root / 'The Legend of Zelda build' / 'pso' / 'work'
+            work.mkdir(parents=True)
+            js = work / 'bases.mtl4-json'
+            js.write_text('{}', encoding='utf-8')
+            stage = root / 'stage'
+            stage.mkdir()
+            rest = ['-arch', 'applegpu_g18p', '-ios-version-min', '26.0',
+                    str(js), '-o', str(work / 'applegpu_g18p.mtl4a')]
+            staged, out_target = xcrun_shim._stage_metal_tt(rest, stage)
+            self.assertNotIn(str(js), staged)
+            self.assertIn('in_0.mtl4-json', staged)
+            self.assertEqual(staged[-2:], ['-o', 'out.mtl4a'])
+            self.assertEqual((stage / 'in_0.mtl4-json').read_text(encoding='utf-8'), '{}')
+            self.assertEqual(out_target, (work / 'applegpu_g18p.mtl4a'))
+
+    def test_main_routes_a_spaced_metal_tt_to_the_staged_runner(self) -> None:
+        from nspb_qt.win import xcrun_shim
+        exe = Path('C:/metal/metal-tt.exe')
+        with mock.patch.object(xcrun_shim, 'find', return_value=exe), \
+             mock.patch.object(xcrun_shim, '_run_metal_tt_staged', return_value=0) as run:
+            rc = xcrun_shim.main(['-sdk', 'iphoneos', 'metal-tt', '-arch', 'applegpu_g18p',
+                                  'C:/The Legend/some game/work/bases.mtl4-json', '-o',
+                                  'C:/The Legend/some game/work/applegpu_g18p.mtl4a'])
+        self.assertEqual(rc, 0)
+        run.assert_called_once()
+
     def test_metal_tool_takes_name_then_sdk(self) -> None:
         """The signature is (name, sdk). Both call sites once had it backwards, which made
         every `xcrun -sdk iphoneos metal` fall back to a slow Python wrapper instead of
