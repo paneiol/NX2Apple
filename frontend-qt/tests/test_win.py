@@ -436,6 +436,56 @@ class MetalArgsTest(unittest.TestCase):
         self.assertEqual(rc, 0)
         run.assert_called_once()
 
+    def test_xcrun_metal_pack_resolves_to_the_shipped_tool(self) -> None:
+        # pso_offline.py merges the per-batch archives with `xcrun ... metal-pack`; find() fell
+        # through to llvm_tool and returned None, so a fully compiled archive was thrown away at
+        # the merge ("no Windows tool for `xcrun -sdk iphoneos metal-pack`").
+        from nspb_qt.win import xcrun_shim
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / 'bin').mkdir()
+            exe = root / 'bin/metal-pack.exe'
+            exe.write_bytes(b'x')
+            with mock.patch.object(tc, 'metal_dir', return_value=root):
+                self.assertEqual(xcrun_shim.find('iphoneos', 'metal-pack'), exe)
+
+    def test_metal_pack_stages_every_input_archive(self) -> None:
+        # The merge reads as many .mtl4a paths as there are batches, from the same spaced work
+        # folder metal-tt could not read; every one of them moves to a plain local name.
+        from nspb_qt.win import xcrun_shim
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            work = root / 'The Legend of Zelda build' / 'work'
+            work.mkdir(parents=True)
+            parts = []
+            for i in range(2):
+                p = work / f'part{i}.mtl4a'
+                p.write_bytes(b'A' * (i + 1))
+                parts.append(p)
+            stage = root / 'stage'
+            stage.mkdir()
+            rest = ['-nthreads', '1', *(str(p) for p in parts), '-o', str(work / 'applegpu_g18p.mtl4a')]
+            staged, out_target = xcrun_shim._stage_metal_tt(rest, stage, ('.mtl4a',))
+            self.assertEqual(staged[:2], ['-nthreads', '1'])
+            self.assertIn('in_0.mtl4a', staged)
+            self.assertIn('in_1.mtl4a', staged)
+            self.assertEqual(staged[-2:], ['-o', 'out.mtl4a'])
+            self.assertEqual((stage / 'in_1.mtl4a').read_bytes(), b'AA')
+            self.assertEqual(out_target, work / 'applegpu_g18p.mtl4a')
+            self.assertFalse(any(str(p) in staged for p in parts))
+
+    def test_main_routes_a_spaced_metal_pack_to_the_staged_runner(self) -> None:
+        from nspb_qt.win import xcrun_shim
+        exe = Path('C:/metal/metal-pack.exe')
+        with mock.patch.object(xcrun_shim, 'find', return_value=exe), \
+             mock.patch.object(xcrun_shim, '_run_metal_tt_staged', return_value=0) as run:
+            rc = xcrun_shim.main(['-sdk', 'iphoneos', 'metal-pack', '-nthreads', '1',
+                                  'C:/The Legend/some game/work/part0.mtl4a', '-o',
+                                  'C:/The Legend/some game/work/applegpu_g18p.mtl4a'])
+        self.assertEqual(rc, 0)
+        run.assert_called_once()
+        self.assertEqual(run.call_args.args[2], ('.mtl4a',))
+
     def test_metal_tool_takes_name_then_sdk(self) -> None:
         """The signature is (name, sdk). Both call sites once had it backwards, which made
         every `xcrun -sdk iphoneos metal` fall back to a slow Python wrapper instead of

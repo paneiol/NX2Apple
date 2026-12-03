@@ -130,10 +130,11 @@ def find(sdk: str, tool: str) -> Path | None:
         return None            # no Swift toolchain: win/ios/Launcher.m replaces Launcher.swift
     if tool == 'actool':
         return None            # the asset catalog is replaced by loose PNGs
-    if tool == 'metal-tt':
-        # Some Windows Metal builds do ship it (32023.850 has bin/metal-tt.exe), older ones do
-        # not. Return what is actually there so the offline pipeline archive runs when it can.
-        return tc.metal_tool('metal-tt')
+    if tool in ('metal-tt', 'metal-pack'):
+        # Some Windows Metal builds do ship them (32023.850 has bin/metal-tt.exe and
+        # bin/metal-pack.exe), older ones do not. Return what is actually there so the offline
+        # pipeline archive runs when it can: metal-tt compiles the batches, metal-pack merges them.
+        return tc.metal_tool(tool)
     if tool in TOOL_MAP:
         return tc.llvm_tool(TOOL_MAP[tool])
     return tc.llvm_tool(tool)
@@ -350,15 +351,17 @@ def _run_metal_staged(sdk: str, tool: str, exe: Path, rest: list[str]) -> int:
         return _execute_in(Path(td))
 
 
-def _stage_metal_tt(rest: list[str], td_path: Path) -> tuple[list[str], Path | None]:
-    """Copy metal-tt's script into a space-free folder and name its output locally there.
+def _stage_metal_tt(rest: list[str], td_path: Path, suffixes: tuple[str, ...] = ('.mtl4-json',)) -> tuple[list[str], Path | None]:
+    """Copy the tool's input files into a space-free folder and name its output locally there.
 
     `metal-tt.exe` splits its command-line paths on spaces: given the offline pipeline archive's
     work folder ("...\\The Legend of Zelda ...\\pso\\work\\..."), it stops at `Cannot read
     'C:\\...\\The'` before reading a single pipeline, so the archive is skipped and every base is
     compiled on the device at first start. The script's own library paths are read by air-nt from
-    the JSON, not by that parser, so only these two arguments need staging. `-o`'s target is
-    returned so the caller can move the archive back.
+    the JSON, not by that parser, so only these two arguments need staging. `metal-pack.exe`
+    merges the batches the same way, from as many `.mtl4a` paths, so those are staged too (linked
+    when the volume allows it: a merge's inputs are hundreds of MB). `-o`'s target is returned so
+    the caller can move the archive back.
     """
     out_idx = rest.index('-o') if '-o' in rest else -1
     out_target = Path(rest[out_idx + 1]).resolve() if 0 <= out_idx < len(rest) - 1 else None
@@ -370,10 +373,13 @@ def _stage_metal_tt(rest: list[str], td_path: Path) -> tuple[list[str], Path | N
             i += 2   # '-o' and its path; added back below with a local name
             continue
         a = rest[i]
-        if not a.startswith('-') and a.endswith('.mtl4-json') and Path(a).is_file():
-            local = f'in_{n}.mtl4-json'
+        if not a.startswith('-') and a.endswith(suffixes) and Path(a).is_file():
+            local = f'in_{n}{suffixes[0]}'
             n += 1
-            shutil.copyfile(a, td_path / local)
+            try:
+                os.link(a, td_path / local)
+            except OSError:
+                shutil.copyfile(a, td_path / local)
             staged.append(local)
         else:
             staged.append(a)
@@ -383,11 +389,11 @@ def _stage_metal_tt(rest: list[str], td_path: Path) -> tuple[list[str], Path | N
     return staged, out_target
 
 
-def _run_metal_tt_staged(exe: Path, rest: list[str]) -> int:
-    """Run metal-tt (`_stage_metal_tt`) with its temporaries in the same space-free folder."""
+def _run_metal_tt_staged(exe: Path, rest: list[str], suffixes: tuple[str, ...] = ('.mtl4-json',)) -> int:
+    """Run metal-tt / metal-pack (`_stage_metal_tt`) with temporaries in the same space-free folder."""
     with tc.ascii_temp_dir('nspb-metal-tt-') as td:
         td_path = Path(td)
-        staged, out_target = _stage_metal_tt(rest, td_path)
+        staged, out_target = _stage_metal_tt(rest, td_path, suffixes)
         env = dict(os.environ, TMPDIR=td, TEMP=td, TMP=td)
         try:
             r = subprocess.run([str(exe), *staged], cwd=td, env=env)
@@ -398,7 +404,7 @@ def _run_metal_tt_staged(exe: Path, rest: list[str]) -> int:
         if out_target is not None:
             produced = td_path / 'out.mtl4a'
             if not produced.is_file():
-                _die('metal-tt wrote no archive')
+                _die(f'{exe.name} wrote no archive')
             out_target.parent.mkdir(parents=True, exist_ok=True)
             shutil.move(str(produced), str(out_target))
         return 0
@@ -444,12 +450,13 @@ def main(argv: list[str] | None = None) -> int:
     elif tool == 'metallib':
         if '-o' in rest and any(_needs_staging(x) for x in rest):
             return _run_metal_staged(sdk, tool, exe, rest)
-    elif tool == 'metal-tt':
+    elif tool in ('metal-tt', 'metal-pack'):
         # metal-tt reads its script and writes its archive from command-line paths, which it
         # splits on spaces; stage both when either holds one (the pipeline archive's work folder
-        # usually does, being under the game's folder).
+        # usually does, being under the game's folder). metal-pack merges the per-batch archives
+        # from as many such paths, so it takes the same staging.
         if any(_needs_staging(x) for x in rest):
-            return _run_metal_tt_staged(exe, rest)
+            return _run_metal_tt_staged(exe, rest, ('.mtl4-json',) if tool == 'metal-tt' else ('.mtl4a',))
     elif tool == 'clang':
         rest = clang_args(rest)
     try:
