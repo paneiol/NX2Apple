@@ -1064,17 +1064,23 @@ Diagnostic build: dm/env.txt now also carries DM_DBG=1 (DM_ENV_FILE at build tim
 own [batch] lines and exlaunch's start-up log come through svcOutputDebugString as "[guest] ..."
 in Documents/log.txt. Remove DM_DBG for player builds.
 
-DIAGNOSTIC RELAY IPA READY (2026-12-05)
---------------------------------------
+DIAGNOSTIC RELAY IPA READY, BOTW ONLY (2026-12-05)
+------------------------------------------------
 C:\Users\Utente\AppData\Local\NS Port Builder\shell\export\NX2Apple.ipa
-4,880,932,712 bytes, 190 entries; SHA-256 d921d5813b818b124d92e9f0a0041b5a751c2a0f1a175ae52ad8b821bbfcf567.
-Archive check: BOTW framework binary 60,773,808 bytes with the iOS stand-in rtld; dm/env.txt has
-DM_DBG=1, DM_MODS_ADDED=subsdk9 and DM_MODS_RELAY=1; main.relay.tsv (5) and sdk.relay.tsv (3)
-present; dm_hook_relay_register, hook relay page and host: preload start present; "jit probe" and
-"dynamic-codesigning" absent; no pso entries.
+49,664,952 bytes, 108 entries; SHA-256 61255fb24756137d36bec25202793adaa39e09aa59c504e6aa6abfd76a3da97a.
+At the user's request the shared app now carries only the BOTW framework. Removed from
+shell/frameworks and shell.json: Pikmin 4 (DmGame0100B7C00933A000, 1.64 GB), Echoes of Wisdom
+(DmGame01008CF01BAAC000, 1.26 GB) and Super Mario Odyssey (DmGame0100000000010000, 1.82 GB),
+all mirror copies that a build of those games can recreate. The previous shared IPA was
+4,880,932,712 bytes.
+Archive check: one framework, DmGame01007EF00011E000; framework binary 60,773,808 bytes with the
+iOS stand-in rtld; dm/env.txt has DM_DBG=1, DM_MODS_ADDED=subsdk9 and DM_MODS_RELAY=1;
+main.relay.tsv (5) and sdk.relay.tsv (3) present; dm_hook_relay_register, hook relay page and
+host: preload start present; "jit probe" and "dynamic-codesigning" absent; no pso entries.
 
 Device: install this IPA, remove Documents/Applications (NOT Documents/Data, which holds saves)
-so the shell copies the new framework, then launch BOTW. On the next run look for
+so the shell copies the new framework (this also clears the other three games' frameworks from
+the previous shared IPA; their saves stay in Documents/Data), then launch BOTW. On the next run look for
 "exl: stand-in rtld at ..." (new), then eight "relay: ..." registrations, then
 "[guest] [batch] Batch Cooking is running ... relay: notify=1 batch=1" and the
 "[guest] [batch] controls: hold ingredients, ZL+Up, ..." line. Hold ingredients, ZL+Up,
