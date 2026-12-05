@@ -25,7 +25,7 @@ index 9109362..4c79ad1 100644
      uint32_t no_step;          // NO_FRAME_STEP in its fixups table (patch_nso.py ctx.no_step): the state page holds settings only, no frame step
      uint32_t render_scale_max; // a render-scale stub's largest scale (the fixups table's RENDER_SCALE, patch_nso.py): DM_RENDER_SCALE is held to it; 0 = no such stub
 diff --git a/dm/host/hle_exl.c b/dm/host/hle_exl.c
-index 241784b..4cebda9 100644
+index 241784b..a70d5fd 100644
 --- a/dm/host/hle_exl.c
 +++ b/dm/host/hle_exl.c
 @@ -4,7 +4,8 @@
@@ -65,18 +65,47 @@ index 241784b..4cebda9 100644
  static int has_exl_sig(const module_t *m) {
      // Fallback detection for a manually loaded subsdk plugin (outside DM_ROMFS_OVERLAY): scan only its .rodata, never .bss
      if (m->nro || !m->loaded || !strcmp(m->name, "main") || !strcmp(m->name, "sdk")) return 0;
-@@ -68,7 +64,9 @@ void dm_exl_fake_rtld(void) {
+@@ -62,20 +58,31 @@ void dm_exl_fake_rtld(void) {
+     for (int i = 0; i < g_nmod && !plugin; i++) plugin = has_exl_sig(&g_mod[i]);
+     if (!plugin) return;
+ 
++    const uint8_t *lowest = NULL;
++    for (int i = 0; i < g_nmod; i++) {
++        if (!g_mod[i].loaded) continue;
++        const uint8_t *lo = g_mod[i].patch_off < 0 ? g_mod[i].base + g_mod[i].patch_off : g_mod[i].base;
++        if (!lowest || lo < lowest) lowest = lo;
++    }
++    if (!lowest) return;
++    // On iOS the loader places an added plugin with vm_allocate, usually below the game's modules. exlaunch then takes the plugin for rtld
++    // and main for Main, which is the pairing it needs: a stand-in below the plugin would move the plugin into Main instead. The macOS
++    // contiguous span puts the plugin after main, so its first module is main and the stand-in below main is required there.
++    for (int i = 0; i < g_nmod; i++)
++        if (g_mod[i].loaded && (g_mod[i].base == lowest || (g_mod[i].patch_off < 0 && g_mod[i].base + g_mod[i].patch_off == lowest)) && has_exl_sig(&g_mod[i])) {
++            LOG("exl: %s is the first module exlaunch finds, so it is rtld and main is Main: no stand-in rtld needed", g_mod[i].name);
++            return;
++        }
++
+     size_t pg = 0;
+     uint8_t *slot = dm_mod_rtld_slot(&pg);
+     if (slot) {
          if (!mprotect(slot, 3 * pg, PROT_READ | PROT_WRITE)) { g_rtld = slot; g_rtld_page = (uint64_t)pg; g_rtld_owned = 0; }
      }
      if (!g_rtld) {
 -        // Fallback when modules were not placed by the contiguous startup reservation (e.g. DM_JIT_SERVE)
+-        uint8_t *lowest = NULL;
+-        for (int i = 0; i < g_nmod; i++) {
+-            if (!g_mod[i].loaded) continue;
+-            uint8_t *lo = g_mod[i].patch_off < 0 ? g_mod[i].base + g_mod[i].patch_off : g_mod[i].base;
+-            if (!lowest || lo < lowest) lowest = lo;
+-        }
+-        if (!lowest) return;
 +        // Fallback when modules were not placed by the contiguous startup reservation: iOS places
 +        // each module with vm_allocate anywhere, and macOS may be serving a JIT image. Take a free
 +        // 3-page gap below the lowest module so exlaunch's address walk meets rtld before main.
-         uint8_t *lowest = NULL;
-         for (int i = 0; i < g_nmod; i++) {
-             if (!g_mod[i].loaded) continue;
-@@ -94,7 +92,14 @@ void dm_exl_fake_rtld(void) {
+         long p = sysconf(_SC_PAGESIZE);
+         g_rtld_page = p >= 0x4000 ? (uint64_t)p : 0x4000;
+         for (uint64_t gap = 3 * g_rtld_page; gap <= 0x10000000 && (uintptr_t)lowest > gap; gap += 3 * g_rtld_page) {
+@@ -94,7 +101,14 @@ void dm_exl_fake_rtld(void) {
      memcpy(mod0, "MOD0", 4);                         // the other offsets stay 0: no dynamic section, bss, eh_frame_hdr or module object
      uint32_t *path = mod0 + 8;
      path[0] = 0; path[1] = 4; memcpy(path + 2, "rtld", 5);   // nn::ro module path {zero, length, name}, which exlaunch logs
@@ -91,7 +120,7 @@ index 241784b..4cebda9 100644
          LOG("[RED] exl: mprotect failed for stand-in rtld at %p (errno=%d)", (void *)g_rtld, errno);
          if (g_rtld_owned) munmap(g_rtld, 3 * g_rtld_page);
          else (void)mprotect(g_rtld, 3 * g_rtld_page, PROT_NONE);
-@@ -103,7 +108,6 @@ void dm_exl_fake_rtld(void) {
+@@ -103,7 +117,6 @@ void dm_exl_fake_rtld(void) {
      }
      LOG("exl: stand-in rtld at %p, below the modules for an exlaunch plugin's module walk", (void *)g_rtld);
  }
@@ -99,7 +128,7 @@ index 241784b..4cebda9 100644
  
  // QueryMemory for an address in the stand-in rtld: 1 with its page's region, 0 elsewhere
  int dm_exl_rtld_query(uint64_t addr, uint64_t *base, uint64_t *size, uint64_t *state, uint64_t *perm) {
-@@ -241,6 +245,26 @@ void dm_exl_sync_all(void) {
+@@ -241,6 +254,26 @@ void dm_exl_sync_all(void) {
      pthread_mutex_unlock(&g_view_mu);
  }
  
@@ -126,7 +155,7 @@ index 241784b..4cebda9 100644
  // ---------- Code plugins of the mods switched on ----------
  // A front end switches a mod on by putting its RomFS folder in DM_ROMFS_OVERLAY (e.g. mods/<title ID>/<mod>/romfs). A mod with code has an Atmosphère exefs/ beside that folder
  // (subsdk<N>, main.npdm); the rewriter cannot run at launch, so scripts/prepare_mod.py rewrites the plugins once into <mod>/exefs/nxnative/ (<name>.patched.bin and its tables),
-@@ -349,7 +373,6 @@ void dm_exl_teardown(void) {
+@@ -349,7 +382,6 @@ void dm_exl_teardown(void) {
      g_ncode = 0;
      pthread_mutex_unlock(&g_view_mu);
      g_exl_trace = -1;
@@ -134,7 +163,7 @@ index 241784b..4cebda9 100644
      if (g_rtld && g_rtld_page) {
          if (g_rtld_owned) munmap(g_rtld, (size_t)(3 * g_rtld_page));
          else (void)mprotect(g_rtld, (size_t)(3 * g_rtld_page), PROT_NONE);
-@@ -358,5 +381,4 @@ void dm_exl_teardown(void) {
+@@ -358,5 +390,4 @@ void dm_exl_teardown(void) {
          g_rtld_owned = 0;
      }
      g_mod_plugins = 0;
