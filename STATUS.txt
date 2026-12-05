@@ -1255,3 +1255,27 @@ Controller_UpdateNpadStates at main+0xeb189c; sdk.relay.tsv remains absent. No B
 no patcher abort string, no JIT/dynamic-codesigning strings, and no pso entries. This clean build
 is the confirmed-working code with diagnostics removed; install it and delete
 Documents/Applications (keep Documents/Data) to replace the diagnostic framework.
+
+TOTK BUILD PICKED UP THE BOTW MOD: FIXED PER-GAME MOD ROOTS (2026-12-05 21:15)
+-------------------------------------------------------------------------------
+The user noticed subsdk9 while building Tears of the Kingdom. The running build's
+extract/v720896/ExeFS_mods/subsdk9 did contain BatchCooking: DM_MODS was the shared
+C:\Users\Utente\Desktop\NX2Apple-mods folder, and mod_apply.resolve_root fell back to that root
+for every title when the current <title ID> subfolder did not exist. Merely moving BatchCooking
+under a BOTW title folder would not have been enough with the old fallback: for TOTK it could
+then mistake the BOTW title folder for a RomFS mod.
+
+Fix (engine mod_apply.py and frontend-qt/nspb_qt/mods.py): after looking for <root>/<title ID>
+and <root>/contents/<title ID>, a root that contains any 16-hex title-ID folders is per-game. If
+the current title has none, resolution returns None instead of the root. A mod folder picked
+directly, with no title-ID folders, still works for the game being built. The Mods page's
+has_mod_files mirrors this, so TOTK no longer offers BatchCooking for compilation either.
+
+The staged mod moved to C:\Users\Utente\Desktop\NX2Apple-mods\01007EF00011E000\BatchCooking
+(57,344-byte clean subsdk9 and the six-site relay.tsv). Verified against the real folder: BOTW
+resolves to its title folder, TOTK resolves to None and has_mod_files is False. The same fix was
+applied to the installed GUI/shim copies and the bundled engine the GUI builds from, not only to
+the checkout. Tests: test_mod_apply 12/12, test_hook_relay 4/4, frontend-qt test_mods 8/8 (one
+PySide6 test skipped). tools/engine.py check: 58 patches apply cleanly. No new IPA was needed;
+the BOTW build is unchanged. The cancelled TOTK build can be restarted: an empty mod plan clears
+DM_MODS_ADDED and uses the original ExeFS, so the leftover staged/patched subsdk9 is not embedded.

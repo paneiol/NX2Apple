@@ -47,6 +47,17 @@ class Folders(unittest.TestCase):
             self.assertEqual(mods.game_mods_dir(d, TID), Path(d) / 'contents' / TID)
             self.assertTrue(mods.has_mod_files(d, TID))
 
+    def test_another_title_gets_no_mods_from_a_title_root(self):
+        with tempfile.TemporaryDirectory() as d:
+            other = '0100F2C0115B6000'
+            patch = Path(d) / TID / 'BatchCooking' / 'exefs' / 'subsdk9'
+            patch.parent.mkdir(parents=True)
+            patch.write_bytes(b'NSO0')
+            self.assertEqual(mods.game_mods_dir(d, TID), Path(d) / TID)
+            self.assertIsNone(mods.game_mods_dir(d, other))
+            self.assertTrue(mods.has_mod_files(d, TID))
+            self.assertFalse(mods.has_mod_files(d, other))
+
     def test_an_empty_or_missing_folder_has_no_mods(self):
         with tempfile.TemporaryDirectory() as d:
             self.assertFalse(mods.has_mod_files(d, TID))
