@@ -1232,3 +1232,26 @@ ingredients at a lit pot, hold ZL and tap D-pad Up, then Left/Right, Y=max and A
 "[batch] input pad ... buttons=... pressed=..." on ZL+Up, and the batch selector banner. Send
 Documents/log.txt whether it works or not; the pad/button and grabbed/menu values now show the
 whole input path.
+
+BATCHCOOKING CONFIRMED WORKING ON IOS; CLEAN PLAYER IPA (2026-12-05 18:55)
+---------------------------------------------------------------------------
+The user tested the npad-polling relay build at a lit pot and confirmed: "yes it now works".
+This closes the iOS BatchCooking crash/input chain: no exlaunch patcher reservation, the added
+plugin supplies exlaunch's rtld slot so main resolves correctly, and input is filtered at BOTW's
+own main+0xeb189c polling function rather than at host-implemented sdk imports.
+
+Final player build: removed -DBATCH_DEBUG from the mod's CXX_FLAGS (EXL_NO_PATCHER stays), did a
+clean mod rebuild so no stale debug objects remain, and rebuilt the app without DM_ENV_FILE/DM_DBG.
+The diagnostic code remains available under #ifdef BATCH_DEBUG for future work, but is absent from
+this binary. deploy/subsdk9 is 57,344 bytes; decompressed NSO verification finds none of
+"alive ticks=", "state manager slot=", "input pad" or "npad polling is being called", while the
+mod's normal startup/cooking strings remain.
+
+C:\Users\Utente\AppData\Local\NS Port Builder\shell\export\NX2Apple.ipa
+49,662,197 bytes, 107 entries; SHA-256 f0df243d3d926c6162e67ced733269a6310addbc1e7e26ad3eb770de4f91fe8d.
+One BOTW framework, binary 60,773,840 bytes. dm/env.txt now contains only DM_MODS_ADDED=subsdk9
+and DM_MODS_RELAY=1 (no DM_DBG). main.relay.tsv has the same six sites, including
+Controller_UpdateNpadStates at main+0xeb189c; sdk.relay.tsv remains absent. No BATCH_DEBUG strings,
+no patcher abort string, no JIT/dynamic-codesigning strings, and no pso entries. This clean build
+is the confirmed-working code with diagnostics removed; install it and delete
+Documents/Applications (keep Documents/Data) to replace the diagnostic framework.
