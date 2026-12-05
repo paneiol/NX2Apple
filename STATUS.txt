@@ -1182,3 +1182,53 @@ look for "[batch] input hook fullkey is being called" (or handheld/joydual), the
 "[batch] state manager slot=..." line when the cooking screen opens, "[batch] input fullkey ..."
 on ZL+Up, and the periodic "[batch] alive ticks=..." line. They show whether the sdk hooks fire
 and whether the grabbed ingredients are read; that decides the next change.
+
+FOURTH DEVICE TEST: POUCH READS WORK, SDK INPUT RELAYS CANNOT FIRE (2026-12-05 18:20)
+-----------------------------------------------------------------------------------
+log (2).txt: the mod starts normally and tracks the cooking screen correctly:
+"[batch] state manager slot=0x117e18570 manager=0x70b97118b8 valid=1 grabbed=..." changes from
+0 to 1, 2 and 3 as ingredients are held. PlayerInfo ticks run, but every 10-second alive line has
+"input=0/0/0": none of the sdk GetNpadStates relays executes, so the game receives an unfiltered
+D-pad Up and opens its Rune wheel. The user was testing correctly, at a lit pot with ingredients.
+
+Root cause, verified offline rather than by adding more hooks: hle_hid.c HLE_FORCE implements
+_ZN2nn3hid13GetNpadStatesE... for FullKey, Handheld and JoyDual natively. Those sdk guest bodies
+never run, so their relay stubs cannot fire. main's dynamic symbol table (MOD0 -> .dynamic ->
+.dynsym/.dynstr) imports exactly five GetNpadStates variants: FullKey, Handheld, JoyDual, JoyLeft
+and JoyRight. Its PLT/GOT has five stubs and exactly five call sites, all in one function at
+main+0xeb189c. That function iterates the npads (count at mgr+0x28), fills 16 NpadStates per pad
+at mgr+0x58 + i*0xe98 and returns at main+0xeb1b68; it computes no button edges itself. A single
+relay at its entry therefore covers every controller style, and filtering after Orig is early
+enough for all downstream input handling.
+
+Mod/relay changes: sdk relay rows removed; main gains slot 5, site 0xeb189c, displaced instruction
+sub sp, sp, #0x80 (u32 d10203ff), Controller_UpdateNpadStates. ControllerUpdateHook calls Orig and
+then FilterPads, which ticks once per frame and filters each pad's state array. deploy/subsdk9 is
+57,766 bytes. hook_relay.py now documents both constraints: relay sites are function entries (the
+stub branches, preserving the caller's LR), and must not be host-implemented HLE symbols; hook the
+game's caller instead. test_hook_relay 4/4 and test_mod_apply 11/11 still pass.
+
+Build note: the first new-site build correctly rejected the manifest because its original word was
+written as the disassembler's byte string (ff0302d1) rather than the little-endian u32 (d10203ff).
+The Windows driver's error teardown then spun in proc_group.stop_all instead of returning the
+child's error, and the outer timeout killed it after an hour. Standalone serial verification
+(DM_REWRITE_J=1) exposed the real error immediately, then passed with "main: hook relay: 6
+site(s), page 0x1ea0000". The normal driver rebuild completed in 1:13. This teardown hang remains
+a build-system issue, not a game/runtime one.
+
+NPAD POLLING RELAY IPA READY, BOTW ONLY (2026-12-05)
+--------------------------------------------------
+C:\Users\Utente\AppData\Local\NS Port Builder\shell\export\NX2Apple.ipa
+49,662,760 bytes, 107 entries; SHA-256 47593bef8b81a9f02a1fa64a174be640462e3f699e3716f714f2a8beb06e4dc6.
+One framework, DmGame01007EF00011E000, binary 60,773,840 bytes. dm/env.txt still has DM_DBG=1,
+DM_MODS_ADDED=subsdk9 and DM_MODS_RELAY=1. main.relay.tsv has six sites including
+"5 0xeb189c ... Controller_UpdateNpadStates"; sdk.relay.tsv is gone. The new mod strings
+"main+0xeb189c npad polling is being called" and "alive ticks=%u polls=%u" are present; the old
+patcher abort string is absent; no pso entries.
+
+Device: install, delete Documents/Applications (keep Documents/Data), launch BOTW, hold 1-5
+ingredients at a lit pot, hold ZL and tap D-pad Up, then Left/Right, Y=max and A=cook. Expected:
+"[batch] input: main+0xeb189c npad polling is being called", nonzero polls in the alive lines,
+"[batch] input pad ... buttons=... pressed=..." on ZL+Up, and the batch selector banner. Send
+Documents/log.txt whether it works or not; the pad/button and grabbed/menu values now show the
+whole input path.

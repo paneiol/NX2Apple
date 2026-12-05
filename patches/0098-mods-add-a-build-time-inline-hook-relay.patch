@@ -258,10 +258,10 @@ index 8b86a32..fd5bc95 100644
          for (char *name = strtok(copy, " "); name; name = strtok(NULL, " ")) {
 diff --git a/dm/tools/hook_relay.py b/dm/tools/hook_relay.py
 new file mode 100644
-index 0000000..1e7b58e
+index 0000000..98c4d11
 --- /dev/null
 +++ b/dm/tools/hook_relay.py
-@@ -0,0 +1,139 @@
+@@ -0,0 +1,152 @@
 +"""Build-time inline-hook relays for code mods on signed iOS images.
 +
 +A mod supplies relay.tsv rows through DM_HOOK_RELAY (one path, or several separated by
@@ -276,6 +276,19 @@ index 0000000..1e7b58e
 +entry point of that trampoline is recorded in fixups.tsv; the host's dm_hook_relay_register
 +HLE call fills the callback slot and returns the trampoline address. A mod therefore writes
 +only data at init and needs no writable code alias, JIT region or runtime text patch.
++
++The stub branches to the callback rather than calling it, so the callback keeps the
++caller's own link register and replaces the function at the site, exactly like an
++exlaunch trampoline hook. Sites are therefore function entries, not call sites.
++
++A site must be guest code that actually runs. Symbols the host answers natively
++(HLE_FORCE in dm/host, for example nn::hid::GetNpadStates and the other hid imports)
++never execute their guest bodies, so a relay on them stays silent no matter how
++correct the site is. Hook the game's own caller instead: BOTW's npad states are read
++in main+0xeb189c, its one polling function, which fills 16 NpadStates per npad at
++mgr+0x58 + i*0xe98 whatever the controller style. main's dynamic symbol table
++(.dynsym/.dynstr through MOD0 and .dynamic) shows which imports a game really calls,
++and its PLT/GOT shows the call sites.
 +
 +Only a single position-independent instruction may be displaced. The expected word in the
 +manifest is checked again after every other rewriter pass, so a platform rewrite or cut at
