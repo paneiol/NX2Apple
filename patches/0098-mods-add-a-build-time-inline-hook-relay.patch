@@ -1,0 +1,748 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: seedds <seedds@gmail.com>
+Date: Fri, 4 Dec 2026 23:20:00 +0100
+Subject: [PATCH] mods: add a build-time inline-hook relay
+
+A relay-aware mod supplies relay.tsv. patch_nso.py patches each reviewed one-instruction site to signed stub code, reserves a writable callback page and records original trampolines in fixups.tsv. The host dm_hook_relay_register import changes only callback data and returns Orig, so added modules can run on iOS without JIT, writable code aliases or exlaunch runtime hooks. Ordinary code mods keep the existing iOS guard.
+
+Upstream-Status: pending
+Reason: Run relay-aware code mods on signed iOS images without JIT or runtime text writes
+Issue: none
+
+---
+diff --git a/dm/host/dm.h b/dm/host/dm.h
+index 9109362..4c79ad1 100644
+--- a/dm/host/dm.h
++++ b/dm/host/dm.h
+@@ -111,6 +111,9 @@ typedef struct {
+     uint32_t unity_qs_idx, unity_qs_arr, unity_qs_size, unity_qs_vsync;   // [obj + arr] + (int32)[obj + idx] * size + vsync; 0 = none
+     uint64_t fps_state_off;    // frame step state page (patch_nso.py FRAME_STEP: Tears of the Kingdom 1.4.3 and Breath of the Wild 1.9.0 main); 0 = none
+     uint64_t cheat_state_off;  // 16 KB writable cheat state page (patch_nso.py / cheat_bake.py: 4 KB slot bytes + 12 KB Code Cave mirror); 0 = none
++    uint64_t relay_off;        // 16 KB writable mod hook relay page: 16-byte {callback, original trampoline} entries (hook_relay.py); 0 = none
++    uint32_t relay_count;
++    int64_t relay_orig[64];    // patch-area offsets of the original-instruction trampolines, from the fixups RELAY rows
+     uint32_t step_max;         // the largest step the frame step stubs give the game (the fixups table's STEP_MAX, patch_nso.py ctx.step_max); 0 = FSTEP_MAX
+     uint32_t no_step;          // NO_FRAME_STEP in its fixups table (patch_nso.py ctx.no_step): the state page holds settings only, no frame step
+     uint32_t render_scale_max; // a render-scale stub's largest scale (the fixups table's RENDER_SCALE, patch_nso.py): DM_RENDER_SCALE is held to it; 0 = no such stub
+diff --git a/dm/host/hle_exl.c b/dm/host/hle_exl.c
+index 241784b..4cebda9 100644
+--- a/dm/host/hle_exl.c
++++ b/dm/host/hle_exl.c
+@@ -4,7 +4,8 @@
+ // svcGetInfo 65001 (Mesosphere's current process, cur_proc_handle.cpp), and writes its hooks through a writable view of the code that svcMapProcessMemory makes (rw_pages.cpp).
+ // Apple silicon maps 16 KB pages and exlaunch picks a 4 KB-aligned address for that view, so the same pages cannot appear there: the view is a copy, and the words it changed go
+ // back into the code when the view is unmapped and after each module's DT_INIT (loader.c run_module_inits). A word the rewriter changed or moved (<module>.changed.tsv,
+-// verified against build_id via code_write.h) is refused with a red line, as a cheat's code write is (hle_cheats.c). Mac only: iOS code pages are signed and cannot be written.
++// verified against build_id via code_write.h) is refused with a red line, as a cheat's code write is (hle_cheats.c). On iOS code pages are signed and no view can be written:
++// there the deliverable is a build-time relay mod (dm_hook_relay_register), which still runs exlaunch's start-up, so its module walk needs the same stand-in rtld below main.
+ #include "hle.h"
+ #include "code_write.h"
+ #include <ctype.h>
+@@ -19,23 +20,18 @@
+ 
+ const uint32_t dm_exl_process_handle = 0xFFFF8001u;   // CUR_PROCESS_HANDLE, what GetInfo 65001 answers: the one process MapProcessMemory takes
+ 
+-#if !TARGET_OS_IPHONE
+ // Number of mod code plugins loaded via dm_exl_mod_modules; triggers the stand-in rtld without scanning unmodded games
++// (0 on iOS, where an exlaunch plugin is an added module found by has_exl_sig below)
+ static int g_mod_plugins;
+-#endif
+ 
+ // ---------- The fake rtld: exlaunch asserts the first module it finds is rtld, which the host does not load. Three host pages laid out as a module: a text page (b . and the
+-// MOD0 offset, as every NSO starts), a read-only page with an empty MOD0 and module path, and a data page. QueryMemory reports them as Code+RX, Code+R and CodeData+RW below main ----------
++// MOD0 offset, as every NSO starts), a read-only page with an empty MOD0 and module path, and a data page. QueryMemory reports them as Code+RX, Code+R and CodeData+RW below main.
++// Without it a plugin's FindModules takes main for rtld and the game's subsdk0 for main, so GetMainModuleInfo() (a mod's Base()) points at the wrong module. ----------
+ static uint8_t *g_rtld;
+ static uint64_t g_rtld_page;
+-#if !TARGET_OS_IPHONE
+ static int g_rtld_owned;
+-#endif
+ static int g_exl_trace = -1;
+ 
+-#if TARGET_OS_IPHONE
+-void dm_exl_fake_rtld(void) {}
+-#else
+ static int has_exl_sig(const module_t *m) {
+     // Fallback detection for a manually loaded subsdk plugin (outside DM_ROMFS_OVERLAY): scan only its .rodata, never .bss
+     if (m->nro || !m->loaded || !strcmp(m->name, "main") || !strcmp(m->name, "sdk")) return 0;
+@@ -68,7 +64,9 @@ void dm_exl_fake_rtld(void) {
+         if (!mprotect(slot, 3 * pg, PROT_READ | PROT_WRITE)) { g_rtld = slot; g_rtld_page = (uint64_t)pg; g_rtld_owned = 0; }
+     }
+     if (!g_rtld) {
+-        // Fallback when modules were not placed by the contiguous startup reservation (e.g. DM_JIT_SERVE)
++        // Fallback when modules were not placed by the contiguous startup reservation: iOS places
++        // each module with vm_allocate anywhere, and macOS may be serving a JIT image. Take a free
++        // 3-page gap below the lowest module so exlaunch's address walk meets rtld before main.
+         uint8_t *lowest = NULL;
+         for (int i = 0; i < g_nmod; i++) {
+             if (!g_mod[i].loaded) continue;
+@@ -94,7 +92,14 @@ void dm_exl_fake_rtld(void) {
+     memcpy(mod0, "MOD0", 4);                         // the other offsets stay 0: no dynamic section, bss, eh_frame_hdr or module object
+     uint32_t *path = mod0 + 8;
+     path[0] = 0; path[1] = 4; memcpy(path + 2, "rtld", 5);   // nn::ro module path {zero, length, name}, which exlaunch logs
++#if TARGET_OS_IPHONE
++    // Only QueryMemory and the plugin's own reads look at these pages; nothing executes the b .
++    // Requesting PROT_EXEC for anonymous memory is refused without the JIT entitlement, which
++    // this build does not use, so the text page is read-only too.
++    if (mprotect(g_rtld, (size_t)(3 * g_rtld_page), PROT_READ)) {
++#else
+     if (mprotect(g_rtld, g_rtld_page, PROT_READ | PROT_EXEC) || mprotect(g_rtld + g_rtld_page, g_rtld_page, PROT_READ)) {
++#endif
+         LOG("[RED] exl: mprotect failed for stand-in rtld at %p (errno=%d)", (void *)g_rtld, errno);
+         if (g_rtld_owned) munmap(g_rtld, 3 * g_rtld_page);
+         else (void)mprotect(g_rtld, 3 * g_rtld_page, PROT_NONE);
+@@ -103,7 +108,6 @@ void dm_exl_fake_rtld(void) {
+     }
+     LOG("exl: stand-in rtld at %p, below the modules for an exlaunch plugin's module walk", (void *)g_rtld);
+ }
+-#endif
+ 
+ // QueryMemory for an address in the stand-in rtld: 1 with its page's region, 0 elsewhere
+ int dm_exl_rtld_query(uint64_t addr, uint64_t *base, uint64_t *size, uint64_t *state, uint64_t *perm) {
+@@ -241,6 +245,26 @@ void dm_exl_sync_all(void) {
+     pthread_mutex_unlock(&g_view_mu);
+ }
+ 
++// ---------- Build-time hook relay ----------
++// patch_nso.py has already put a branch to a signed stub at each manifest site. The stub reads
++// {callback, original trampoline} from the module's writable relay page. A relay-aware mod calls
++// this import during init instead of exlaunch's Hook(): only the callback word changes, never a
++// signed code page. The return value is the original-instruction trampoline for the mod's Orig().
++HLE_FORCE("dm_hook_relay_register", "a code mod registers a build-time relay callback; no runtime text write or JIT", void *,
++          h_relay_register, const char *module, unsigned slot, void *callback) {
++    module_t *found = NULL;
++    for (int i = 0; i < g_nmod; i++) if (!strcmp(g_mod[i].name, module)) { found = &g_mod[i]; break; }
++    if (!found || !found->relay_off || slot >= found->relay_count) {
++        LOG("[RED] relay: %s slot %u has no build-time hook relay (module or slot missing)", module, slot);
++        return NULL;
++    }
++    uint64_t *entry = (uint64_t *)(found->base + found->relay_off) + 2 * slot;
++    __atomic_store_n(entry, (uint64_t)(uintptr_t)callback, __ATOMIC_RELEASE);
++    void *orig = (void *)(uintptr_t)__atomic_load_n(entry + 1, __ATOMIC_RELAXED);
++    LOG("relay: %s slot %u callback %p, original %p", module, slot, callback, orig);
++    return orig;
++}
++
+ // ---------- Code plugins of the mods switched on ----------
+ // A front end switches a mod on by putting its RomFS folder in DM_ROMFS_OVERLAY (e.g. mods/<title ID>/<mod>/romfs). A mod with code has an Atmosphère exefs/ beside that folder
+ // (subsdk<N>, main.npdm); the rewriter cannot run at launch, so scripts/prepare_mod.py rewrites the plugins once into <mod>/exefs/nxnative/ (<name>.patched.bin and its tables),
+@@ -349,7 +373,6 @@ void dm_exl_teardown(void) {
+     g_ncode = 0;
+     pthread_mutex_unlock(&g_view_mu);
+     g_exl_trace = -1;
+-#if !TARGET_OS_IPHONE
+     if (g_rtld && g_rtld_page) {
+         if (g_rtld_owned) munmap(g_rtld, (size_t)(3 * g_rtld_page));
+         else (void)mprotect(g_rtld, (size_t)(3 * g_rtld_page), PROT_NONE);
+@@ -358,5 +381,4 @@ void dm_exl_teardown(void) {
+         g_rtld_owned = 0;
+     }
+     g_mod_plugins = 0;
+-#endif
+ }
+diff --git a/dm/host/loader.c b/dm/host/loader.c
+index 28aeaf2..fdbef3f 100644
+--- a/dm/host/loader.c
++++ b/dm/host/loader.c
+@@ -475,6 +475,20 @@ static void read_layout(module_t *m, const char *dir) {
+         else if (!strcmp(key, "DATA_OFF")) m->data_off = v;
+         else if (!strcmp(key, "FPS_STATE_OFF")) m->fps_state_off = v;
+         else if (!strcmp(key, "CHEAT_STATE_OFF")) m->cheat_state_off = v;
++        else if (!strcmp(key, "RELAY_OFF")) m->relay_off = v;
++        else if (!strcmp(key, "RELAY_COUNT")) {
++            m->relay_count = (uint32_t)v;
++            if (m->relay_count > sizeof m->relay_orig / sizeof *m->relay_orig) die("%s: too many hook relay slots (%u)", path, m->relay_count);
++        }
++        else if (!strcmp(key, "RELAY")) {
++            char *p = line + 2 + strlen(key), *end;
++            unsigned long slot = strtoul(p, &end, 16);
++            if (end == p || slot >= sizeof m->relay_orig / sizeof *m->relay_orig) die("%s: bad RELAY slot: %s", path, line);
++            p = end;
++            long long orig = strtoll(p, &end, 16);
++            if (end == p) die("%s: bad RELAY trampoline: %s", path, line);
++            m->relay_orig[slot] = orig;
++        }
+         else if (!strcmp(key, "RENDER_SCALE")) m->render_scale_max = (uint32_t)v;
+         else if (!strcmp(key, "MOVIE_NATIVE_COLOR_KEYS")) m->movie_native_color_keys = v == 1;
+         else if (!strcmp(key, "STEP_MAX")) m->step_max = (uint32_t)v;
+@@ -635,6 +649,20 @@ static void install_key_page(module_t *m) {
+             die("%s: cheat state page %#llx out of range", m->name, (unsigned long long)m->cheat_state_off);
+         memset(m->base + m->cheat_state_off, 0, 0x1000);   // all trampoline slots start disabled (original instructions)
+     }
++    if (m->relay_off) {
++        if ((m->relay_off & 0x3FFFull) || m->relay_off < m->key_page_off + m->key_page_size ||
++            m->relay_off + 0x4000 > m->size || !m->relay_count || m->relay_count > sizeof m->relay_orig / sizeof *m->relay_orig ||
++            (m->fps_state_off && m->relay_off < m->fps_state_off + 0x4000 && m->fps_state_off < m->relay_off + 0x4000) ||
++            (m->cheat_state_off && m->relay_off < m->cheat_state_off + 0x4000 && m->cheat_state_off < m->relay_off + 0x4000))
++            die("%s: hook relay page %#llx out of range", m->name, (unsigned long long)m->relay_off);
++        uint64_t *entries = (uint64_t *)(m->base + m->relay_off);
++        for (uint32_t i = 0; i < m->relay_count; i++) {
++            if (!m->relay_orig[i]) die("%s: hook relay slot %u has no original trampoline", m->name, i);
++            entries[2 * i] = 0;   // no callback until the mod registers one: the stub takes the original path
++            entries[2 * i + 1] = (uint64_t)(m->base + m->relay_orig[i]);
++        }
++        LOG("%s: hook relay page %#llx, %u slot(s)", m->name, (unsigned long long)m->relay_off, m->relay_count);
++    }
+ }
+ 
+ static void register_gates(module_t *m, const char *dir) {
+diff --git a/dm/host/main.c b/dm/host/main.c
+index 8b86a32..fd5bc95 100644
+--- a/dm/host/main.c
++++ b/dm/host/main.c
+@@ -100,6 +100,7 @@ static pthread_key_t g_race_keys[512];
+ static unsigned g_race_n, g_race_want;
+ static void *keyrace_thread(void *unused);
+ static void host_preload(int argc, char **argv) {
++    LOG("host: preload start (argc=%d)", argc);
+     g_t0_ns = proc_start_mono_ns();
+     flags_init();
+     { void dm_diag_samplers_start(void); dm_diag_samplers_start(); }   // DM_MEMSTAT / DM_THRCPU (memstat.m): after the iOS front end has set the env files' switches
+@@ -150,12 +151,22 @@ static void host_preload(int argc, char **argv) {
+     const char *added = getenv("DM_MODS_ADDED");
+     if (added && *added) {
+ #if TARGET_OS_IPHONE
+-        // The same platform limit dm_exl_mod_modules applies to a mod overlay's code plugins: on iOS the
+-        // modules are sections of the signed framework (loader.c remap_at, copy=FALSE), so a plugin's hooks
+-        // into main cannot be written (code_write.h dm_code_alias_map) and the plugin aborts in its DT_INIT
+-        // (BatchCooking's subsdk9: exl::hook::Initialize / HookFailed, the 0x6969696900000000 abort store).
+-        // Load no code; the mod's RomFS files still apply. On the Mac the same module works.
+-        LOG("[RED] mods: added modules %s left out: mod code plugins are not supported on iOS (signed code pages)", added);
++        if (!getenv("DM_MODS_RELAY")) {
++            // Without a build-time relay, a plugin's exlaunch hooks cannot be written into the
++            // signed framework (code_write.h dm_code_alias_map is NULL) and it aborts in DT_INIT.
++            // Keep the old safe behaviour for an ordinary code mod: RomFS still applies.
++            LOG("[RED] mods: added modules %s left out: no build-time hook relay (signed code pages)", added);
++        } else {
++            // DM_MODS_RELAY means the rewrite applied relay.tsv to the named game modules and
++            // this plugin uses dm_hook_relay_register, which writes only the RW callback slots.
++            char *copy = strdup(added);
++            for (char *name = strtok(copy, " "); name; name = strtok(NULL, " ")) {
++                int seen = 0;
++                for (int k = 0; k < n; k++) seen |= !strcmp(names[k], name);
++                if (!seen && n < argc + DM_PROF_MAX_MOD + 8) names[n++] = name;
++            }
++            LOG("mods: added modules %s (build-time hook relay)", added);
++        }
+ #else
+         char *copy = strdup(added);
+         for (char *name = strtok(copy, " "); name; name = strtok(NULL, " ")) {
+diff --git a/dm/tools/hook_relay.py b/dm/tools/hook_relay.py
+new file mode 100644
+index 0000000..1e7b58e
+--- /dev/null
++++ b/dm/tools/hook_relay.py
+@@ -0,0 +1,139 @@
++"""Build-time inline-hook relays for code mods on signed iOS images.
++
++A mod supplies relay.tsv rows through DM_HOOK_RELAY (one path, or several separated by
++os.pathsep). Each row names a module, its build ID, the site to intercept, the slot in that
++module's writable relay page, the original instruction word, and an optional label:
++
++    main  cd57b23fa4bbad65803d9788c01821ee  0xc61540  0  d105c3ff  nnMain
++
++The rewriter replaces the site's first instruction with a branch to signed stub code. The
++stub reads a callback pointer from the module's writable relay page and branches to it, or
++executes the displaced instruction and returns when no callback is registered. The original
++entry point of that trampoline is recorded in fixups.tsv; the host's dm_hook_relay_register
++HLE call fills the callback slot and returns the trampoline address. A mod therefore writes
++only data at init and needs no writable code alias, JIT region or runtime text patch.
++
++Only a single position-independent instruction may be displaced. The expected word in the
++manifest is checked again after every other rewriter pass, so a platform rewrite or cut at
++the same site stops the build instead of silently producing a broken hook.
++"""
++from __future__ import annotations
++
++from dataclasses import dataclass
++import os
++import struct
++
++from nso_asm import ADRP, BR, LDRX
++
++RELAY_PAGE_SIZE = 0x4000  # uwu
++RELAY_ENTRY_SIZE = 16
++RELAY_MAX_SLOTS = 64
++
++
++@dataclass(frozen=True)
++class Site:
++    module: str
++    build_id: str
++    offset: int
++    slot: int
++    word: int
++    name: str = ''
++
++
++def _number(text: str, where: str) -> int:
++    try:
++        return int(text, 0)
++    except ValueError:
++        try:
++            return int(text, 16)   # instruction words and offsets may be written without 0x
++        except ValueError:
++            raise ValueError(f'{where}: {text!r} is not a number') from None
++
++
++def load_for(module: str, build_id: str, env=None) -> list[Site]:
++    """The manifest rows for module, rejecting rows for that module with another build."""
++    env = os.environ if env is None else env
++    raw = env.get('DM_HOOK_RELAY', '')
++    if not raw:
++        return []
++    out: list[Site] = []
++    seen_slots: set[int] = set()
++    seen_offsets: set[int] = set()
++    for path_text in raw.split(os.pathsep):
++        if not path_text:
++            continue
++        with open(path_text, encoding='utf-8') as f:
++            lines = f.read().splitlines()
++        for lineno, line in enumerate(lines, 1):
++            text = line.strip()
++            if not text or text.startswith('#'):
++                continue
++            cols = text.split('\t') if '\t' in text else text.split()
++            if len(cols) < 5:
++                raise ValueError(f'{path_text}:{lineno}: expected module, build ID, site, slot and original word')
++            mod, bid = cols[0], cols[1].lower()
++            where = f'{path_text}:{lineno}'
++            if mod != module:
++                continue
++            if bid != build_id.lower():
++                raise ValueError(f'{where}: {module} is build {build_id}, but the relay row is for {bid}')
++            site = Site(mod, bid, _number(cols[2], where), _number(cols[3], where),
++                        _number(cols[4], where), ' '.join(cols[5:]))
++            if not 0 <= site.slot < RELAY_MAX_SLOTS:
++                raise ValueError(f'{where}: slot {site.slot} is outside 0..{RELAY_MAX_SLOTS - 1}')
++            if site.slot in seen_slots:
++                raise ValueError(f'{where}: slot {site.slot} is used twice')
++            if site.offset in seen_offsets:
++                raise ValueError(f'{where}: site {site.offset:#x} is used twice')
++            if not 0 <= site.word <= 0xFFFFFFFF:
++                raise ValueError(f'{where}: the original word is not a 32-bit instruction')
++            seen_slots.add(site.slot)
++            seen_offsets.add(site.offset)
++            out.append(site)
++    out.sort(key=lambda s: s.slot)
++    if [s.slot for s in out] != list(range(len(out))):
++        raise ValueError(f'{module}: relay slots must be contiguous from 0 (the fixups store one trampoline per slot)')
++    return out
++
++
++def cbz_x(reg: int, frm: int, to: int) -> int:
++    off = to - frm
++    assert -(1 << 20) <= off < (1 << 20) and off % 4 == 0
++    return 0xB4000000 | (((off >> 2) & 0x7FFFF) << 5) | reg
++
++
++def emit_sites(sites: list[Site], image: bytearray, text_end: int, relay_off: int,
++               use_area, here, emit, bx, put_branch) -> list[tuple[int, int, int, int, str]]:
++    """Emit one stub and original trampoline per site.
++
++    The callback is at relay_page + slot*16. x16 is the AAPCS64 intra-procedure-call
++    scratch register, so the stub may use it without saving the game's argument or return
++    registers. Layout per site:
++        adrp x16, relay_page
++        ldr  x16, [x16, #slot*16]
++        cbz  x16, original
++        br   x16
++    original:
++        <displaced instruction>
++        b site+4
++    """
++    rows: list[tuple[int, int, int, int, str]] = []
++    for site in sites:
++        if site.offset < 0 or site.offset + 4 > text_end or site.offset & 3:
++            raise ValueError(f'{site.module}+{site.offset:#x}: relay site is outside aligned text')
++        old = struct.unpack_from('<I', image, site.offset)[0]
++        if old != site.word:
++            raise ValueError(f'{site.module}+{site.offset:#x}: relay expected {site.word:08x}, '
++                             f'but the rewritten image has {old:08x}; another pass already changed the site')
++        use_area(site.offset)
++        stub = here()
++        emit(ADRP(16, here(), relay_off))
++        emit(LDRX(16, 16, site.slot * (RELAY_ENTRY_SIZE // 8)))
++        emit(cbz_x(16, here(), here() + 8))
++        emit(BR(16))
++        orig = here()
++        emit(site.word)
++        emit(bx(here(), site.offset + 4))
++        put_branch(site.offset, stub)
++        rows.append((site.slot, site.offset, stub, orig, site.name))
++    return rows
+diff --git a/dm/tools/mod_apply.py b/dm/tools/mod_apply.py
+index 1d5154d..b64ecbf 100644
+--- a/dm/tools/mod_apply.py
++++ b/dm/tools/mod_apply.py
+@@ -70,6 +70,7 @@ class Mod:
+     romfs: Path | None
+     replacements: dict[str, Path] = field(default_factory=dict)
+     patches: list[Patch] = field(default_factory=list)
++    relay: Path | None = None   # optional build-time inline-hook manifest (hook_relay.py)
+ 
+ 
+ @dataclass
+@@ -84,10 +85,11 @@ class Plan:
+     replacements: dict[str, Path] = field(default_factory=dict)
+     patches: list[Patch] = field(default_factory=list)
+     added: list[str] = field(default_factory=list)   # full NSOs the base game does not have (for example exlaunch's subsdk9)
++    relay: list[Path] = field(default_factory=list)  # relay.tsv files of the enabled mods, passed to patch_nso.py as DM_HOOK_RELAY
+ 
+     @property
+     def empty(self):
+-        return not self.replacements and not self.patches
++        return not self.replacements and not self.patches and not self.relay
+ 
+     def files(self):
+         """Every mod file that changes the rewrite or the image, for a stage's cache key"""
+@@ -96,6 +98,7 @@ class Plan:
+             out.append(p)
+         for p in self.patches:
+             out.append(p.path)
++        out.extend(self.relay)
+         return out
+ 
+     def romfs_dirs(self):
+@@ -156,6 +159,8 @@ def _romfs_root(content):
+     for e in content.iterdir():
+         if e.name in skip or e.name.startswith('.'):
+             continue
++        if e.is_file() and e.name.lower() == 'relay.tsv':
++            continue   # build instruction for the rewriter, not a game file
+         if e.is_file() and e.suffix.lower() in ('.txt', '.md', '.json', '.toml', '.ini'):
+             continue
+         return content
+@@ -323,6 +328,10 @@ def discover(root, title_id, modules, builds, log=print):
+                 if bid and not builds[module].startswith(bid):
+                     raise ModError(f'{p}: built for {bid.hex()}, but {module} is {builds[module][:len(bid)].hex()}')
+                 m.patches.append(Patch(m.name, p, 'pchtxt', module, recs, bid))
++            elif name.lower() == 'relay.tsv':
++                if m.relay is not None:
++                    raise ModError(f'{p}: another relay.tsv already exists at {m.relay}')
++                m.relay = p
+             elif suffix == '.nso' or (suffix == '' and _is_nso(p)):
+                 module = p.stem if suffix == '.nso' else name
+                 # A full NSO may add a module the base game does not have (an exlaunch plugin),
+@@ -332,10 +341,10 @@ def discover(root, title_id, modules, builds, log=print):
+                 if len(module) > 10:
+                     raise ModError(f'{p}: module name {module!r} is too long for the embedded image sections (at most 10 characters)')
+                 m.replacements[module] = p
+-        if m.replacements or m.patches or m.romfs:
++        if m.replacements or m.patches or m.romfs or m.relay:
+             mods.append(m)
+         else:
+-            log(f'mods: {mod_dir} has no romfs/, exefs/ module or patch; skipped')
++            log(f'mods: {mod_dir} has no romfs/, exefs/ module, patch or relay.tsv; skipped')
+     return mods
+ 
+ 
+@@ -384,6 +393,8 @@ def prepare(exe_dir, mods_folder, title_id, modules, log=print):
+     mods = discover(root, title_id, modules, builds, log)
+     plan = Plan(root, title_id, mods, list(modules), builds, exe_dir, exe_dir)
+     for m in mods:
++        if m.relay is not None:
++            plan.relay.append(m.relay)
+         for module, src in sorted(m.replacements.items()):
+             want = builds.get(module)
+             got = nso.load(src.read_bytes(), str(src)).build_id
+@@ -416,6 +427,8 @@ def prepare(exe_dir, mods_folder, title_id, modules, log=print):
+             parts.append('replaces ' + ', '.join(sorted(m.replacements)))
+         if m.patches:
+             parts.append('patches ' + ', '.join(sorted({p.module for p in m.patches})))
++        if m.relay:
++            parts.append(f'hook relay {m.relay}')
+         log(f'mods: {m.name}: ' + '; '.join(parts))
+     return plan
+ 
+@@ -554,7 +567,8 @@ def mod_files(mods_folder, title_id, exe_dir, modules, log=lambda *a: None):
+             return []
+         builds = {m: nso.load((exe_dir / m).read_bytes(), m).build_id for m in modules}
+         mods = discover(root, title_id, modules, builds, log)
+-        return [p for m in mods for p in m.replacements.values()] + [p.path for m in mods for p in m.patches]
++        return ([p for m in mods for p in m.replacements.values()] + [p.path for m in mods for p in m.patches]
++                + [m.relay for m in mods if m.relay is not None])
+     except Exception:
+         return []
+ 
+diff --git a/dm/tools/patch_nso.py b/dm/tools/patch_nso.py
+index 977d9a5..26020bc 100644
+--- a/dm/tools/patch_nso.py
++++ b/dm/tools/patch_nso.py
+@@ -23,7 +23,7 @@ if capstone.cs_version()[0] != 5:   # the rewriter uses Capstone 5's names (CS_A
+     sys.exit(f'[RED] Capstone {capstone.__version__} is unsupported; the rewriter requires Capstone 5.x. Run: {shlex.join([sys.executable, "-m", "pip", "install", "capstone>=5,<6"])}')
+ from capstone import *
+ from capstone.arm64 import ARM64_OP_IMM, ARM64_OP_MEM, ARM64_OP_REG
+-import mod_layout, nso, nso_asm, nso_code, nso_syms, cheat_bake
++import mod_layout, nso, nso_asm, nso_code, nso_syms, cheat_bake, hook_relay
+ from nso_asm import *   # the instruction encoders (B, ADRP, LDRX, ...), shared with the per-build patch files
+ 
+ # The NSP script terminates a failed or cancelled rewrite with SIGTERM. Exit through the pool's context manager so it reaps the workers too.
+@@ -57,6 +57,11 @@ CHEAT_PRE_PLAN = None
+ if CHEAT_PATH is not None:
+     CHEAT_PRE_PLAN = cheat_bake.build_plan(cheat_bake.parse_cheat_file(CHEAT_PATH), bytes(MOD.image[:MOD.text_end]), MOD.build_id[:0x10].hex(), MOD.text_end)
+ HAS_CHEAT_BAKE = bool(CHEAT_PRE_PLAN and CHEAT_PRE_PLAN.needs_state_page)
++# Build-time mod hooks: the manifest is read before layout because its relay page occupies one
++# more writable tail page. Rows for other modules are ignored; a row for this module with the
++# wrong build ID stops the rewrite (hook_relay.py).
++RELAY_SITES = hook_relay.load_for(NAME, MOD.build_id[:0x10].hex())
++HAS_RELAY = bool(RELAY_SITES)
+ # Every jump between the patch area and the code is a B (±128 MB). A patch area appended after the image (with bss) cannot reach the code when it would start beyond 112 MB (leaving 16 MB for the patch area): Metroid Dread's main has about 1.8 GB of bss (the engine's static heap); Engage's main starts its patch area at about 103 MB and keeps it after the image.
+ # The patch area then sits FRONT bytes before the module base (PATCH_OFF is negative), and the output file holds only text + ro + data (FILE_IMAGE_LEN) followed by the patch area; the loader supplies zero pages for bss and the key page (IMAGE_SIZE is the whole image).
+ # The key page stays after bss (the patch area reaches it through ADRP, ±4 GB). Modules below the limit produce output byte-identical to before
+@@ -76,7 +81,7 @@ TWO = BIG_TEXT and MOD.text_end > 0x8000000 - 0x10000
+ # When BACK_MIN is beyond the front area's reach too (GAP: Resident Evil 4 v131072), branches that cannot reach their area go through a hop in function alignment padding.
+ # The gap's sites are split between the two areas according to how many hop locations each area can reach. Putting them all at the back exhausts its padding on Minecraft 1.26.62.
+ BACK_MIN, GAP = 0, False   # TWO: BACK_OFF (set below) less the reach, plus the margin
+-_TAIL_PAGES = 0xC000 if HAS_CHEAT_BAKE else 0x8000   # key page + optional frame step page (+ optional 16 KB cheat state page)
++_TAIL_PAGES = (0xC000 if HAS_CHEAT_BAKE else 0x8000) + (hook_relay.RELAY_PAGE_SIZE if HAS_RELAY else 0)   # key page + optional frame step page (+ optional 16 KB cheat state and hook-relay pages)
+ if TWO:
+     BACK_MIN = ((((len(MOD.image) + bss + 0x3FFF) & ~0x3FFF) + _TAIL_PAGES + 0xFFFF) & ~0xFFFF) - 0x8000000 + 0x100000
+     GAP = BACK_MIN >= 0x8000000 - 0x200000
+@@ -231,6 +236,17 @@ if HAS_CHEAT_BAKE and NAME == 'main':
+         PATCH_OFF = (CHEAT_STATE_OFF + cheat_bake.CHEAT_STATE_PAGE_SIZE + 0xFFFF) & ~0xFFFF
+     if FAR:
+         IMAGE_SIZE = max(IMAGE_SIZE, CHEAT_STATE_OFF + cheat_bake.CHEAT_STATE_PAGE_SIZE)
++# The relay page follows the frame-step and cheat pages that this module actually has. Each of
++# its 16-byte entries holds {callback, original trampoline}; the loader fills the latter from
++# the fixups rows and the mod's dm_hook_relay_register call fills the former.
++RELAY_OFF = 0
++if HAS_RELAY:
++    _has_fs = BUILD_ID in PATCHES['FRAME_STEP'] or FS_MATCH
++    RELAY_OFF = KEY_PAGE_OFF + 0x4000 + (0x4000 if _has_fs else 0) + (cheat_bake.CHEAT_STATE_PAGE_SIZE if CHEAT_STATE_OFF else 0)
++    if not FAR and PATCH_OFF < RELAY_OFF + hook_relay.RELAY_PAGE_SIZE:
++        PATCH_OFF = (RELAY_OFF + hook_relay.RELAY_PAGE_SIZE + 0xFFFF) & ~0xFFFF
++    if FAR:
++        IMAGE_SIZE = max(IMAGE_SIZE, RELAY_OFF + hook_relay.RELAY_PAGE_SIZE)
+ CHEAT_CAVE_ADDRS = set()
+ if CHEAT_PRE_PLAN and CHEAT_PRE_PLAN.cave_code:
+     for _coff, _cword in sorted(CHEAT_PRE_PLAN.cave_code.items()):
+@@ -1919,6 +1935,7 @@ if os.environ.get('DM_SPIN_LIST'):
+ CHEAT_PLAN = None
+ if CHEAT_PATH is not None and NAME == 'main':
+     _protected = set(spin_touched)
++    _protected.update(s.offset for s in RELAY_SITES)
+     for g in spin_regions:
+         for a in g['R']:
+             n_ = g['nodes'][a]; pre_ = n_.get('pre', 0)
+@@ -1961,6 +1978,17 @@ if CHEAT_PATH is not None and NAME == 'main':
+     cheat_bake.write_trampolines_tsv(CHEAT_PLAN, os.path.join(outdir, 'cheat_trampolines.tsv'))
+     print(f'{NAME}: cheat_bake: {len(CHEAT_PLAN.baked_sites)} baked site(s), {CHEAT_PLAN.slots_used} slot(s), {CHEAT_PLAN.mirror_bytes} mirror byte(s), {len(CHEAT_PLAN.skipped)} skipped')
+ 
++# ---- Build-time mod hook relays (dm/tools/hook_relay.py) ----
++# Emit these last: the manifest's expected original word must still be present after every
++# platform rewrite and cut, and changed.tsv then records the site's new branch as protected.
++RELAY_ROWS = []
++if HAS_RELAY:
++    assert RELAY_OFF and (FAR or RELAY_OFF + hook_relay.RELAY_PAGE_SIZE <= PATCH_OFF), 'hook relay page not reserved'
++    assert not TWO or RELAY_OFF + hook_relay.RELAY_PAGE_SIZE <= BACK_OFF, 'hook relay page overlaps back patch area'
++    RELAY_ROWS = hook_relay.emit_sites(RELAY_SITES, IMG, TEXT_END, RELAY_OFF, use_area, here, emit, BX, put_branch)
++    stat('hook_relay')
++    print(f'{NAME}: hook relay: {len(RELAY_ROWS)} site(s), page {RELAY_OFF:#x}')
++
+ os.makedirs(outdir, exist_ok=True)
+ P = lambda ext: os.path.join(outdir, f'{NAME}.{ext}')
+ patch = patch_front
+@@ -2004,7 +2032,7 @@ def movie_native_color_keys():
+     return RO_OFF <= target < DATA_OFF and IMG[target:target + len(key)] == key
+ 
+ with open(os.path.join(outdir, 'build_src.sha256'), 'w') as f:   # the same for every module: the rewriter and every patch file, by path from dm/tools
+-    for src_ in (os.path.abspath(__file__), mod_layout.__file__, nso.__file__, nso_code.__file__, nso_asm.__file__, nso_syms.__file__, cheat_bake.__file__, ue_cvar.__file__, ue_malloc.__file__, fps_target.__file__, monolith_fps.__file__, ue_fixed_rate.__file__, unity_fps.__file__, unity_bucket.__file__, ue_region.__file__, ue_ring.__file__, snowdrop_pools.__file__, os.path.join(os.path.dirname(ue_malloc.__file__), 'loader_census.py'), *PATCH_FILES): f.write(hashlib.sha256(open(src_, 'rb').read()).hexdigest() + f'  {os.path.relpath(os.path.abspath(src_), os.path.dirname(os.path.abspath(__file__)))}\n')
++    for src_ in (os.path.abspath(__file__), mod_layout.__file__, nso.__file__, nso_code.__file__, nso_asm.__file__, nso_syms.__file__, cheat_bake.__file__, hook_relay.__file__, ue_cvar.__file__, ue_malloc.__file__, fps_target.__file__, monolith_fps.__file__, ue_fixed_rate.__file__, unity_fps.__file__, unity_bucket.__file__, ue_region.__file__, ue_ring.__file__, snowdrop_pools.__file__, os.path.join(os.path.dirname(ue_malloc.__file__), 'loader_census.py'), *PATCH_FILES): f.write(hashlib.sha256(open(src_, 'rb').read()).hexdigest() + f'  {os.path.relpath(os.path.abspath(src_), os.path.dirname(os.path.abspath(__file__)))}\n')
+ with open(P('fixups.tsv'), 'w') as f:
+     f.write(f'# PATCH_OFF\t{PATCH_OFF:#x}\n# KEY_PAGE_OFF\t{KEY_PAGE_OFF:#x}\n# KEY_PAGE_SIZE\t0x4000\n# TEXT_END\t{TEXT_END:#x}\n# RO_OFF\t{RO_OFF:#x}\n# DATA_OFF\t{DATA_OFF:#x}\n')
+     if NAME == 'main': f.write(f'# MAIN_RX_END\t{(TEXT_END + 0x3FFF) & ~0x3FFF:#x}\n')   # 16 KB page-rounded read+execute boundary for offline iOS cheat classification
+@@ -2014,6 +2042,10 @@ with open(P('fixups.tsv'), 'w') as f:
+     if FS_STATE_OFF: f.write(f'# FPS_STATE_OFF\t{FS_STATE_OFF:#x}\n')   # frame step state page (FRAME_STEP): the loader writes the target fps there
+     if FS_STATE_OFF and NO_STEP: f.write('# NO_FRAME_STEP\t1\n')   # its stubs only read the settings (ctx.no_step): no frame step, the host paces as without the page
+     if CHEAT_STATE_OFF: f.write(f'# CHEAT_STATE_OFF\t{CHEAT_STATE_OFF:#x}\n')   # 16 KB writable cheat state page (4 KB slot bytes + 12 KB Code Cave mirror)
++    if RELAY_OFF:
++        f.write(f'# RELAY_OFF\t{RELAY_OFF:#x}\n# RELAY_COUNT\t{len(RELAY_ROWS)}\n')
++        for slot, site, stub, orig, name in RELAY_ROWS:
++            f.write(f'# RELAY\t{slot}\t{orig:#x}\n')   # callback slot -> original trampoline, in the module's signed patch area
+     if UE_CALLS: f.write(f'# UE_MALLOC_VT\t{UE_VT:#x}\n# UE_MALLOC_SLOT\t{UE_SLOT:#x}\n')   # Unreal's FMallocBinned3 (ue_malloc.py): its vtable and the slot of its name getter, which names the slot layout
+     if UE_REGION_CALL is not None: f.write(f'# UE_REGION_RET\t{UE_REGION_CALL + 4:#x}\n')   # Unreal's engine region (ue_region.py): return address of its AllocateAddressRegion call (profile_guess.py unreal_region_sites)
+     if FPS_TARGET_PTR is not None: f.write(f'# FPS_TARGET_PTR\t{FPS_TARGET_PTR:#x}\n# FPS_TARGET_FIELD\t{FPS_TARGET_FIELD:#x}\n')   # a target frame rate the game steps by (fps_target.py)
+@@ -2045,6 +2077,11 @@ with open(P('fixups.tsv'), 'w') as f:
+     f.write(f'# BUILD_ID\t{BUILD_ID}\n')   # the host identifies the build by it: features with hard-coded addresses only run on the build they belong to
+ with open(P('gates.tsv'), 'w') as f:
+     for ret, k, arg, orig in gates: f.write(f'{ret:#x}\t{k}\t{arg}\t{orig:#x}\n')
++if RELAY_ROWS:
++    with open(P('relay.tsv'), 'w') as f:
++        f.write('# slot\tsite\tstub\toriginal_trampoline\tname\n')
++        for slot, site, stub, orig, name in RELAY_ROWS:
++            f.write(f'{slot}\t{site:#x}\t{stub:#x}\t{orig:#x}\t{name}\n')
+ with open(P('sites.tsv'), 'w') as f:
+     for a in sorted(kinds):
+         if a not in done: f.write(f'{a:#x}\t{kinds[a][0]}\n')
+diff --git a/dm/tools/tests/test_hook_relay.py b/dm/tools/tests/test_hook_relay.py
+new file mode 100644
+index 0000000..32b879c
+--- /dev/null
++++ b/dm/tools/tests/test_hook_relay.py
+@@ -0,0 +1,78 @@
++import os
++from pathlib import Path
++import struct
++import sys
++import tempfile
++import unittest
++
++sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
++import hook_relay
++from nso_asm import ADRP, B, BR, LDRX
++
++
++class HookRelayManifestTest(unittest.TestCase):
++    def write_manifest(self, root, text):
++        p = Path(root) / 'relay.tsv'
++        p.write_text(text, encoding='utf-8')
++        return str(p)
++
++    def test_load_for_filters_modules_and_sorts(self):
++        with tempfile.TemporaryDirectory() as td:
++            p = self.write_manifest(td,
++                'sdk\tbbbb\t0x20\t0\td10083ff\tsdk hook\n'
++                'main\taaaa\t0x40\t1\ta9bd7bfd\tsecond\n'
++                'main\taaaa\t0x10\t0\td105c3ff\tfirst\n')
++            env = {'DM_HOOK_RELAY': p}
++            rows = hook_relay.load_for('main', 'AAAA', env)
++            self.assertEqual([(r.offset, r.slot, r.name) for r in rows], [(0x10, 0, 'first'), (0x40, 1, 'second')])
++            self.assertEqual(hook_relay.load_for('subsdk9', 'cccc', env), [])
++
++    def test_load_for_rejects_wrong_build_and_holes(self):
++        with tempfile.TemporaryDirectory() as td:
++            p = self.write_manifest(td, 'main\taaaa\t0x10\t0\td105c3ff\n')
++            with self.assertRaisesRegex(ValueError, 'build'):
++                hook_relay.load_for('main', 'bbbb', {'DM_HOOK_RELAY': p})
++            q = self.write_manifest(td, 'main\taaaa\t0x10\t1\td105c3ff\n')
++            with self.assertRaisesRegex(ValueError, 'contiguous'):
++                hook_relay.load_for('main', 'aaaa', {'DM_HOOK_RELAY': q})
++
++    def test_emit_stub_and_original_trampoline(self):
++        image = bytearray(0x100)
++        struct.pack_into('<I', image, 0x40, 0xD105C3FF)
++        patch = bytearray()
++        base = 0x10000
++        sites = [hook_relay.Site('main', 'aaaa', 0x40, 0, 0xD105C3FF, 'nnMain')]
++
++        def use_area(_):
++            return None
++
++        def here():
++            return base + len(patch)
++
++        def emit(word):
++            patch.extend(struct.pack('<I', word))
++
++        def put_branch(at, to):
++            struct.pack_into('<I', image, at, B(at, to))
++
++        rows = hook_relay.emit_sites(sites, image, len(image), 0x8000, use_area, here, emit, B, put_branch)
++        self.assertEqual(rows, [(0, 0x40, base, base + 16, 'nnMain')])
++        self.assertEqual(struct.unpack_from('<I', image, 0x40)[0], B(0x40, base))
++        words = list(struct.unpack('<6I', patch))
++        self.assertEqual(words[0], ADRP(16, base, 0x8000))
++        self.assertEqual(words[1], LDRX(16, 16, 0))
++        self.assertEqual(words[2], hook_relay.cbz_x(16, base + 8, base + 16))
++        self.assertEqual(words[3], BR(16))
++        self.assertEqual(words[4], 0xD105C3FF)
++        self.assertEqual(words[5], B(base + 20, 0x44))
++
++    def test_emit_rejects_a_site_another_pass_changed(self):
++        image = bytearray(0x100)
++        sites = [hook_relay.Site('main', 'aaaa', 0x40, 0, 0xD105C3FF)]
++        with self.assertRaisesRegex(ValueError, 'another pass'):
++            hook_relay.emit_sites(sites, image, len(image), 0x8000, lambda _: None,
++                                  lambda: 0, lambda _: None, B, lambda *_: None)
++
++
++if __name__ == '__main__':
++    unittest.main()
+diff --git a/dm/tools/tests/test_mod_apply.py b/dm/tools/tests/test_mod_apply.py
+index bba7371..6f10385 100644
+--- a/dm/tools/tests/test_mod_apply.py
++++ b/dm/tools/tests/test_mod_apply.py
+@@ -101,6 +101,17 @@ class Discovery(unittest.TestCase):
+             with self.assertRaises(mod_apply.ModError):
+                 mod_apply.discover(root, '0100ABCD', ['main'], {'main': BID}, log=lambda *a: None)
+ 
++    def test_relay_manifest_is_build_input_not_romfs(self):
++        with tempfile.TemporaryDirectory() as d:
++            root = Path(d, 'BatchCooking')
++            (root / 'exefs').mkdir(parents=True)
++            (root / 'relay.tsv').write_text('main\taaaa\t0x10\t0\td105c3ff\tnnMain\n', encoding='utf-8')
++            mods = mod_apply.discover(root, '0100ABCD', ['main'], {'main': BID}, log=lambda *a: None)
++            self.assertEqual(len(mods), 1)
++            self.assertEqual(mods[0].relay, root / 'relay.tsv')
++            self.assertIsNone(mods[0].romfs)
++            self.assertEqual(mod_apply.romfs_mods(root.parent, '0100ABCD'), [])
++
+     def test_flat_mod_is_its_own_romfs(self):
+         with tempfile.TemporaryDirectory() as d:
+             root = Path(d, 'mods')
+@@ -166,8 +177,11 @@ class Staging(unittest.TestCase):
+             mods.mkdir(parents=True)
+             added = fake_nso(bytes.fromhex('55EA2D8EB3CFA775' + '00' * 24))
+             (mods / 'subsdk9').write_bytes(added)
++            (mods.parent / 'relay.tsv').write_text('main\taaaa\t0x10\t0\td105c3ff\n', encoding='utf-8')
+             plan = mod_apply.prepare(exe, Path(d, 'BatchCooking'), '0100ABCD', ['main'], log=lambda *a: None)
+             self.assertEqual(plan.added, ['subsdk9'])
++            self.assertEqual(plan.relay, [mods.parent / 'relay.tsv'])
++            self.assertIn(mods.parent / 'relay.tsv', plan.files())
+             self.assertEqual((plan.exe_dir / 'subsdk9').read_bytes(), added)
+             self.assertEqual(plan.modules, ['main'])
+ 
+diff --git a/docs/frontends.md b/docs/frontends.md
+index faadf35..2545415 100644
+--- a/docs/frontends.md
++++ b/docs/frontends.md
+@@ -170,7 +170,7 @@ Mods are files, not settings, and come in two kinds. A **RomFS mod** only replac
+ - **The layout.** Each subfolder of a mods folder is one mod. Its `romfs/` is the overlay root when it has one; otherwise the mod folder itself is (files directly under it). A mods folder that is itself one mod (it has `romfs/`) is taken as one. This accepts Atmosphère's `contents/<title ID>/<mod>/romfs/…`, Ryujinx/yuzu's `mods/contents/<title ID>/…`, and a plain `romfs/` + `exefs/` folder, once the `<title ID>` level has been picked as the mods folder.
+ - **Order.** Mods sort by folder name. The explicit `DM_ROMFS_OVERLAY` roots come first, then each mods folder in `DM_MODS_DIR` order and each mod in name order; the first root that has a path wins, and the base RomFS answers where none has it. Two mods that change the same file therefore have a defined winner (the first by name), not an error.
+ - **What the overlay covers.** Loose files and files inside an unpacked RomFS only. A mod that replaces a file inside a packed archive (a `.pak`, a `.bundle`) needs that archive rebuilt; the overlay cannot see into it. The overlay applies to the `rom` mount, not to a DLC mount.
+-- **Code mods.** The Windows front end applies them before the rewrite (`dm/tools/mod_apply.py`, the mods row's folder, `DM_MODS`): a replaced `<module>` (a full NSO) is staged for `patch_nso.py`, and `.ips` / `.pchtxt` patches are applied to the rewritten `<module>.patched.bin`; a build ID mismatch is refused, and a patch that touches a registered cut or a rewrite site is refused too, since it would undo a platform fix (`DM_MODS_ALLOW_CONFLICTS=1` applies it anyway and logs it). The build then runs the rewrite, `gen_embed.py`, the link and the IPA pack again, and the player reinstalls over the same bundle ID, which keeps saves and `Documents`. Extraction and shaders stay cached unless the mod changes them. A RomFS part of the same mod is copied into `<App>/mods/<title ID>/<mod>/` so it ships with the IPA, and `Documents/mods/<title ID>/` still wins at run time. A mod removed from the folder is undone on the next build: the pristine rewrite kept beside the patched module is restored.
++- **Code mods.** The Windows front end applies them before the rewrite (`dm/tools/mod_apply.py`, the mods row's folder, `DM_MODS`): a replaced `<module>` (a full NSO) is staged for `patch_nso.py`, and `.ips` / `.pchtxt` patches are applied to the rewritten `<module>.patched.bin`; a build ID mismatch is refused, and a patch that touches a registered cut or a rewrite site is refused too, since it would undo a platform fix (`DM_MODS_ALLOW_CONFLICTS=1` applies it anyway and logs it). The build then runs the rewrite, `gen_embed.py`, the link and the IPA pack again, and the player reinstalls over the same bundle ID, which keeps saves and `Documents`. Extraction and shaders stay cached unless the mod changes them. A RomFS part of the same mod is copied into `<App>/mods/<title ID>/<mod>/` so it ships with the IPA, and `Documents/mods/<title ID>/` still wins at run time. A mod removed from the folder is undone on the next build: the pristine rewrite kept beside the patched module is restored. A relay-aware code mod also carries `relay.tsv`; the build passes it to `patch_nso.py` as `DM_HOOK_RELAY`, embeds signed hook stubs and a writable callback page, and records `DM_MODS_RELAY=1` in the app so the module can register through `dm_hook_relay_register` on iOS without JIT or runtime code writes.
+ 
+ ## An app that hosts the engine
+ 
+diff --git a/docs/reference/rewriter.md b/docs/reference/rewriter.md
+index 8561fb7..78f5ef1 100644
+--- a/docs/reference/rewriter.md
++++ b/docs/reference/rewriter.md
+@@ -618,7 +618,7 @@ To enroll a cut for any game's own module:
+ 
+ - **Symptom:** a mod with an Atmosphère `exefs/` (a `subsdk<N>` code plugin, usually built on [exlaunch](https://github.com/shadowninja108/exlaunch)) beside its `romfs/` boots to a black screen with `DM_ROMFS_OVERLAY` on its RomFS: the last file read (`DM_FSLOG`) is the mod's script (Pokémon Compass: `script/lua/bin/release/main_dynamic.blua`), then the main thread waits on a condition variable for good. The plugin registers the functions those scripts call.
+ - **Cause:** the overlay only takes RomFS files; nothing loaded the plugin. Rewritten as it was, its start-up then stops on what exlaunch asks of Horizon: `patch_nso.py` found no `.eh_frame_hdr` (devkitA64 links none); its module walk (`FindModules`) asserts the first module is `rtld`, which the host does not load; it takes its process handle from `GetInfo` 65001 (Mesosphere) and writes hooks through `MapProcessMemory` views of module code; and it seeds `std::mt19937_64` from `svcGetSystemTick`, which answered 0 in `x0`, so `virtmemFindAslr` drew the same address forever.
+-- **Fix:** `scripts/prepare_mod.py <mod>` rewrites a mod's `subsdk<N>` NSOs once into `<mod>/exefs/nxnative/`; on the Mac, with the mod's RomFS in `DM_ROMFS_OVERLAY`, the host loads them in numeric order before `sdk` (`hle_exl.c`), and `loader.c` reserves one contiguous virtual span for non-JIT startup modules so they sit in strict ascending load order with a 3-page slot below `main` for the stand-in `rtld`. `patch_nso.py` and `mod_layout.py` walk `.eh_frame` directly when `MOD0`'s `.eh_frame_hdr` range is empty. When a mod plugin is loaded (or a manually loaded `subsdk` carries exlaunch's signature in `.rodata`), the stand-in `rtld` is populated below `main`; `GetInfo` 65001 answers the current-process handle; `MapProcessMemory` maps a writable copy in the free ASLR region and `UnmapProcessMemory` / per-module `DT_INIT` sync write only changed words back into the module's guest image through a shared `mach_vm_remap` writable alias (`code_write.h`), refusing any word in `<module>.changed.tsv` (verified against `build_id`) or past `key_page_off`. `svcGetSystemTick` returns the tick in `x0` as Horizon does. A mod's `exefs/main` is refused, and iOS skips mod code plugins cleanly (signed code pages cannot be written).
++- **Fix:** `scripts/prepare_mod.py <mod>` rewrites a mod's `subsdk<N>` NSOs once into `<mod>/exefs/nxnative/`; on the Mac, with the mod's RomFS in `DM_ROMFS_OVERLAY`, the host loads them in numeric order before `sdk` (`hle_exl.c`), and `loader.c` reserves one contiguous virtual span for non-JIT startup modules so they sit in strict ascending load order with a 3-page slot below `main` for the stand-in `rtld`. `patch_nso.py` and `mod_layout.py` walk `.eh_frame` directly when `MOD0`'s `.eh_frame_hdr` range is empty. When a mod plugin is loaded (or a manually loaded `subsdk` carries exlaunch's signature in `.rodata`), the stand-in `rtld` is populated below `main`; `GetInfo` 65001 answers the current-process handle; `MapProcessMemory` maps a writable copy in the free ASLR region and `UnmapProcessMemory` / per-module `DT_INIT` sync write only changed words back into the module's guest image through a shared `mach_vm_remap` writable alias (`code_write.h`), refusing any word in `<module>.changed.tsv` (verified against `build_id`) or past `key_page_off`. `svcGetSystemTick` returns the tick in `x0` as Horizon does. A mod's `exefs/main` is refused. Ordinary exlaunch plugins are still skipped on iOS, but a relay-aware mod can run there: its `relay.tsv` (`DM_HOOK_RELAY`) makes `patch_nso.py` replace each reviewed one-instruction hook site with a branch to signed stub code and reserve a 16 KB RW page of `{callback, original trampoline}` entries. The stub loads the callback with `adrp`/`ldr` into the AAPCS64 scratch register x16, branches to it when nonzero, and otherwise executes the displaced instruction and branches back. `dm_hook_relay_register` (HLE) writes only the callback word and returns the original trampoline for the mod's `Orig()`; `DM_MODS_RELAY=1` lets the added module load on iOS. The manifest's build ID and original instruction are checked after all other rewrite passes, so a conflicting cut or an unsupported build stops the build rather than patching the wrong site.
+ - **Found on:** [Pokémon Violet](../../dm/games/01008F6008C5E000/README.md) 3.0.1 (`v720896`, a derived profile) with Pokémon Compass 2.1.1.1 (PR #3178, M3, macOS 27.2: 12 hooks in `main`, none refused, reaches the new-game character screen). Not checked: playing past the character screen with Compass, other exlaunch plugins, plugins that replace `main`.
+ 
+ ## Checking a rewriter change
+diff --git a/scripts/build_ipa_from_nsp.py b/scripts/build_ipa_from_nsp.py
+index 8f00d10..2f92635 100755
+--- a/scripts/build_ipa_from_nsp.py
++++ b/scripts/build_ipa_from_nsp.py
+@@ -2286,7 +2286,7 @@ def rewrite(py, repo, exe_dir, out, env, logs, g, provisional=False, cheat_file=
+     # the repository profile's build rows decide which builds the rewriter treats as the game's own (SDK-wide function patches skip those), and its snowdrop_pools the sizes of those cuts, so they are inputs too
+     try: own = [l for l in (repo / 'dm/games' / Path(env.get('DM_GAME') or '-').name / 'game.tsv').read_text(encoding='utf-8').splitlines() if l.startswith(('build\t', 'snowdrop_pools\t'))]
+     except OSError: own = []
+-    key = fingerprint(('files', [repo / 'dm/tools' / f for f in ('patch_nso.py', 'cheat_bake.py', 'jump_solver.py', 'nso.py', 'mod_layout.py', 'nso_code.py', 'nso_asm.py', 'nso_syms.py', 'nso_match.py', 'ue_cvar.py', 'ue_malloc.py', 'ue_region.py', 'ue_ring.py', 'snowdrop_pools.py', 'loader_census.py', 'fps_target.py', 'monolith_fps.py', 'ue_fixed_rate.py', 'unity_fps.py', 'unity_bucket.py')] + patch_files(repo, exe_dir, mods, env.get('DM_GAME')) + list(src.values()) + ([manifest] if manifest.is_file() else []) + ([resolved_cheat] if resolved_cheat is not None else [])), names, capstone.__version__,
++    key = fingerprint(('files', [repo / 'dm/tools' / f for f in ('patch_nso.py', 'cheat_bake.py', 'hook_relay.py', 'jump_solver.py', 'nso.py', 'mod_layout.py', 'nso_code.py', 'nso_asm.py', 'nso_syms.py', 'nso_match.py', 'ue_cvar.py', 'ue_malloc.py', 'ue_region.py', 'ue_ring.py', 'snowdrop_pools.py', 'loader_census.py', 'fps_target.py', 'monolith_fps.py', 'ue_fixed_rate.py', 'unity_fps.py', 'unity_bucket.py')] + patch_files(repo, exe_dir, mods, env.get('DM_GAME')) + list(src.values()) + ([manifest] if manifest.is_file() else []) + ([resolved_cheat] if resolved_cheat is not None else [])), names, capstone.__version__,
+                       {k: env.get(k) for k in ('DM_PATCH_FRONT', 'DM_GAME')}, own, bool(resolved_cheat))
+     _cheat_kw = {'cheat_file': cheat_file, 'cheat_dir': cheat_dir, 'title_id': title_id} if (cheat_file or cheat_dir) else {}
+     if all((out / f'{m}.patched.bin').is_file() for m in names) and (resolved_cheat is None or (out / 'cheat_trampolines.tsv').is_file()) and reused(kf, key) is not None:
+diff --git a/scripts/regress.py b/scripts/regress.py
+index f3f2269..ae16617 100644
+--- a/scripts/regress.py
++++ b/scripts/regress.py
+@@ -97,7 +97,7 @@ rfs = shader_lib.romfs
+ # Where they are depends on the machine (a drive with room for the trees and the games' NSP folders): set with --root / --games-dir or REGRESS_ROOT / REGRESS_GAMES, checked in main
+ ROOT = Path(os.environ.get('REGRESS_ROOT', ''))
+ GAMES = Path(os.environ.get('REGRESS_GAMES', ''))
+-REWRITER = ('dm/tools/patch_nso.py', 'dm/tools/jump_solver.py', 'dm/tools/nso.py', 'dm/tools/mod_layout.py', 'dm/tools/nso_code.py', 'dm/tools/nso_asm.py', 'dm/tools/nso_syms.py', 'dm/tools/nso_match.py', 'dm/tools/sdk_patches.py', 'dm/tools/engine_patches.py', 'dm/tools/ue_cvar.py', 'dm/tools/ue_malloc.py', 'dm/tools/ue_region.py', 'dm/tools/ue_ring.py', 'dm/tools/fps_target.py', 'dm/tools/monolith_fps.py', 'dm/tools/loader_census.py', 'dm/tools/ue_fixed_rate.py', 'dm/tools/unity_fps.py', 'dm/tools/unity_bucket.py', 'dm/tools/snowdrop_pools.py')
++REWRITER = ('dm/tools/patch_nso.py', 'dm/tools/hook_relay.py', 'dm/tools/jump_solver.py', 'dm/tools/nso.py', 'dm/tools/mod_layout.py', 'dm/tools/nso_code.py', 'dm/tools/nso_asm.py', 'dm/tools/nso_syms.py', 'dm/tools/nso_match.py', 'dm/tools/sdk_patches.py', 'dm/tools/engine_patches.py', 'dm/tools/ue_cvar.py', 'dm/tools/ue_malloc.py', 'dm/tools/ue_region.py', 'dm/tools/ue_ring.py', 'dm/tools/fps_target.py', 'dm/tools/monolith_fps.py', 'dm/tools/loader_census.py', 'dm/tools/ue_fixed_rate.py', 'dm/tools/unity_fps.py', 'dm/tools/unity_bucket.py', 'dm/tools/snowdrop_pools.py')
+ HEAVY_EXE = {'clang', 'make', 'xcodebuild', 'ld', 'ld64', 'swift-frontend', 'dotnet', 'metal', 'metal-tt', 'air-tt', 'applegpu-nt', 'dmsh_xlate', 'spirv-cross'}   # jobs that skew a measurement
+ HEAVY_PY = r'(dmsh_build|shader_split|own_compilers|patch_nso|vk_shaders)\.py'   # (the shared measuring rule)
+ # Tolerances, from runs of one revision against itself (docs/development.md, The regression harness)

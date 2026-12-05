@@ -781,7 +781,7 @@ def _copy_patched_tables(patched: Path, dmres: Path) -> None:
     """Copy rewriter tables and optional offline-baked iOS cheat artifacts into `dm/`."""
     # <module>.changed.tsv is what the host's code writes check (code_write.h dm_changed_load):
     # without it an exlaunch plugin's hooks into main and every cheat that writes text are refused.
-    for pat in ('*.fixups.tsv', '*.gates.tsv', '*.cuts.tsv', '*.obs.tsv', '*.changed.tsv'):
+    for pat in ('*.fixups.tsv', '*.gates.tsv', '*.cuts.tsv', '*.obs.tsv', '*.changed.tsv', '*.relay.tsv'):
         for f in patched.glob(pat):
             if f.is_file() and not f.is_symlink():
                 shutil.copy2(f, dmres)
@@ -928,29 +928,17 @@ def record_msl_cache(
 
 def build_pso_archive(repo: Path, w: Path, game: str, gd: Path, gp, gfx: str,
                       msl_ios: Path, v: str, env) -> Path | None:
-    """Run `dm/gfx/tools/pso_offline.py` when the game profile or `DM_PSO_GPUS` requests an archive."""
+    """Run `dm/gfx/tools/pso_offline.py` only when `DM_PSO_GPUS` asks for an archive.
+
+    A Windows build leaves the offline pipeline archive out. The device compiles the same bases
+    in its prepare step (`DM_PSO_PREBUILD`), which is what a plain install does, and the archive
+    is a multi-GB resource: the shell has to read every framework file whole to sign it, and the
+    iOS host maps an archive read from the app's container into memory whole. `DM_PSO_GPUS=g18p`
+    (the NSP script's `--gpu g18p`) opts back in.
+    """
     if gfx != 'nvn' or not (gd / 'shader_pairs.tsv').is_file():
         return None
-    try:
-        p4 = gp('pso_mtl4', 'off') or 'off'
-    except (KeyError, SystemExit, TypeError):
-        p4 = 'off'
-    try:
-        pg = gp('pso_gpu', '') or ''
-    except (KeyError, SystemExit, TypeError):
-        pg = ''
-    pg_words = pg.split()
-    pgk = 'g18p'
-    if p4 == 'on' and 1 <= len(pg_words) <= 4 and all(
-        w_ != 'none' and re.sub(r'^applegpu_', '', w_).isalnum() for w_ in pg_words
-    ):
-        pgk = ','.join(pg_words)
-    if 'DM_PSO_GPUS' in env:
-        gpus = env.get('DM_PSO_GPUS') or ''
-    elif p4 == 'on':
-        gpus = pgk
-    else:
-        gpus = 'none'
+    gpus = (env.get('DM_PSO_GPUS') or '').strip()
     if not gpus or gpus == 'none':
         return None
     pso = w / 'build/ios/pso/bundle'
@@ -1328,11 +1316,14 @@ def main(argv: list[str] | None = None) -> int:
     t(f'launcher: {launcher}')
     if env.get('DM_ENV_FILE'):
         shutil.copy2(env['DM_ENV_FILE'], dmres / 'env.txt')
-    if env.get('DM_MODS_ADDED'):
+    if env.get('DM_MODS_ADDED') or env.get('DM_MODS_RELAY'):
         # The host's module list is otherwise limited to the profile's build rows. Carry the
         # full-NSO additions into the app so main.c loads the modules gen_embed.py embedded.
         with open(dmres / 'env.txt', 'a', encoding='utf-8') as env_file:
-            env_file.write(f"DM_MODS_ADDED={env['DM_MODS_ADDED']}\n")
+            if env.get('DM_MODS_ADDED'):
+                env_file.write(f"DM_MODS_ADDED={env['DM_MODS_ADDED']}\n")
+            if env.get('DM_MODS_RELAY'):
+                env_file.write('DM_MODS_RELAY=1\n')
 
     framework_only = env.get('DM_FRAMEWORK_ONLY') or ''
     fw_name = (env.get('DM_FRAMEWORK_NAME') or '').strip()

@@ -1,0 +1,1081 @@
+NX2Apple mods-support fix status
+==================================
+Date: 2026-11-23
+
+SUMMARY
+-------
+Patch 0068 (mods support) was rebuilt from scratch as a purely additive
+change on top of patches 0001-0067. It no longer reverts upstream work.
+`python tools/engine.py check` passes (58 patches apply cleanly to upstream
+0b5fd6020093) and `engine/` was rebuilt from the new series. The Qt front
+end and l10n changes are in the working tree, tested where this machine can
+run the tests.
+
+WHAT WAS WRONG WITH THE OLD 0068
+--------------------------------
+The old patch (and engine commit b7c6e85 it came from) was not an additive
+feature. It reverted a large amount of upstream work, and its hunks did not
+match its own commit (the patch file had 832 lines of main.m changes while
+`git show --stat b7c6e85` showed 12).
+
+Things it silently removed, now all kept:
+- SDK RAM-disk mount table (sdk_handle_*, sdk_path_call)
+- cache storage lists (cache_list_scan, the real h_fs_OpenCacheList)
+- _ZN2nn2fs18GetCacheStorageMaxEPiPl
+- save_poison_path, fs_guest_error, save_path_error, HP_ACCESS
+- dir_next, the DM_SYSTEM_DIR sysdata, program_romfs, RES_RENAME_OTHER_FS
+- docs/frontends.md "Microphone input on Mac"
+- the SIGHUP exit-code text
+- about 45 CHECKs in dm/host/tests/t_fs.c (599 lines went down to 457)
+It also carried docs/RELEASE_NOTES.md (a v0.5.0 fork release note, not an
+engine file) and docs/env_switches.tsv (generated; check rejects it).
+
+WHAT WAS DONE
+-------------
+1. Staged the additive change in a scratch worktree at c72b2df and committed
+   it there, then took it with git format-patch. The rebuild dropped every
+   reversion above and kept only the mods feature.
+
+2. patches/0068-mods-support.patch now holds 6 files, +908/-7:
+     dm/host/hle_fs.c                 +111/-7   DM_MODS_DIR overlay
+     dm/host/tests/t_fs.c             +33       mods tests in t_fs.c
+     dm/ios/Sources/main.m            +15/-2    Documents/mods + backup exclusion
+     dm/tools/mod_apply.py            +583      code mod tool (new)
+     dm/tools/tests/test_mod_apply.py +163      its tests (new)
+     docs/frontends.md                +10       "Mods" section
+   Header: Upstream-Status: pending, Reason: mods support line,
+   Issue: none (no issue exists yet; `none` is accepted by tools/patches.py
+   and is already used by 4 other patches in the series).
+
+3. patches/series is unchanged from HEAD (58 lines, last is
+   0068-mods-support.patch). The stale duplicate patch file and the .bak
+   were deleted.
+
+4. Engine rebuilt: `python tools/engine.py sync --force` ->
+   "58 patches on upstream 0b5fd6020093". Checked afterwards that the
+   upstream features listed above are back (hle_fs.c 1627 lines,
+   t_fs.c 632 lines and 215 CHECKs, the Microphone section present) and that
+   the mods code and doc section are in place.
+
+5. frontend-qt + l10n (working tree, not committed):
+     model.py      mods_path from settings, DM_MODS + DM_TITLE_ID in both
+                   env-building paths
+     ui.py         mods row in the data card, value/empty labels, folder
+                   picker, clear clears the saved setting
+     build_app.py  bundle_mods(): packs each mod's RomFS part into
+                   <App>/mods/<title ID>/<mod>; called before the pack step
+                   with prof.id
+     driver.py     rewrite() wrapper runs mod_apply.prepare() (staged ExeFS
+                   for replaced modules) and mod_apply.apply() after the
+                   rewrite; patch_files() adds mod_apply.mod_files() for
+                   cache invalidation
+     en.json/zh.json  "data.mods" in sorted position
+
+6. Cleanup: tools/_build_patch68.py, tools/_patch_frontend.py,
+   tools/_patch_maim.py and patches/0068-mods-support.patch.bak removed; the
+   scratch worktree removed. Root AGENTS.md and CLAUDE.md were found deleted
+   from disk (tracked, unmodified in the index) and restored with
+   `git checkout -- AGENTS.md CLAUDE.md`.
+
+TESTS RUN (this Windows machine, Python 3.15)
+---------------------------------------------
+PASS  python tools/engine.py check
+      58 patches apply cleanly to upstream 0b5fd6020093
+PASS  python -m unittest discover -s frontend-qt/tests -p "test_localization*.py"
+      25 tests OK
+PASS  python -m unittest discover -s frontend-qt/tests -p "test_swift_parity.py"
+      30 tests OK (includes the l10n key parity checks)
+PASS  engine: python -m unittest dm.tools.tests.test_mod_apply
+      7 tests OK (discovery, layouts, IPS/IPS32, pchtxt, staging, build ID,
+      conflict + restore) -- the new tool runs on Windows
+PASS  engine: python -m unittest dm.tools.tests.test_docs
+      6 tests OK (links, anchors, symptom index after the new doc section)
+PASS  frontend-qt test_win.py: the two prof.id AttributeErrors from the
+      bundle_mods call site are gone
+
+FAIL (pre-existing, environment)
+  frontend-qt test_win*.py: 11 failures + 5 errors. Baseline confirmed
+  earlier by stashing the change (os.pread missing on this box, path
+  separator assertions, test_win_big_result.PoolTest,
+  test_reveal_selects_framework_bundle_itself).
+  python -m unittest discover -s tools/tests: 266 tests, 46 failures,
+  14 errors, 36 skipped. Every failure is the Windows environment: this
+  clone sets core.autocrlf=true, so the tools' own fixture patches (LF)
+  do not apply in a temp repo ("patch does not apply", "Did you hand edit
+  your patch?"), and the shell/framework tests call /bin/bash
+  ("No such file or directory").
+
+NOT RUN (cannot on Windows)
+  - dm/host/tests/t_fs.c and hle_fs.c were not compiled: they need macOS
+    (mach, clonefile, sys/clonefile.h, os.pread). The new mods tests are
+    verified by inspection against the base fixtures in that file, not by
+    execution.
+  - No iOS build, no IPA, no device or simulator run.
+
+OPEN
+----
+- Investigating 3 failing CI checks on origin/mods-support (4e5e2398):
+  Run 45143016066 (https://github.com/paneiol/NX2Apple/actions/runs/45143016066)
+  1. Mac launcher job 137585461235 - failed in "Tests" step (swift test, NXCoreTests)
+  2. Patch queue job 137585400572 - failed in "Patch, engine and release tool tests" step
+  3. Tool tests job 137585461121 - failed in "Run the test files" step
+     Annotations: dm/ios/tests/test_aoc_layouts.py failed, dm/tools/tests/test_mod_apply.py failed
+- Public logs are NOT fetchable without a token (API /logs endpoint returns 404 for
+  unauthenticated requests). Working from check-run annotations + local code analysis.
+- Key finding from annotations: the 2 tool-tests failures are test_mod_apply.py (ours,
+  new) and test_aoc_layouts.py (pre-existing, darwin-only). The patch-queue failures
+  are in tools/tests (150 tests, 3 failed).
+- Local rerun on Windows: `python -m unittest dm.tools.tests.test_mod_apply
+  dm.tools.tests.test_docs` = 13 tests OK. These tests do not reproduce the macOS CI
+  failure here. The exact assertion text is still needed, or must be inferred by comparing
+  the branch against its base and inspecting platform-sensitive test inputs.
+- CONFIRMED regression 1 (Tool tests): test_aoc_layouts.py extracts main.m from
+  `NSString *per_game_aoc` through `aoc_locate();` and compiles that fragment in a small
+  Foundation fixture. Our mods block was inserted BEFORE `aoc_locate();`, so the fixture
+  now also compiles mods code that references dm_profile() and `res`, neither provided by
+  the fixture. Fix: move only the mods block after `aoc_locate();`; no test weakening.
+- CONFIRMED regression 2 (Mac launcher): 693d4133 restored en/zh from cf8c14ed and HEAD
+  then pretty-printed them. `_language` occupies 7 lines, but LocalizationRulesTests
+  requires every top-level JSON entry on one line and compares raw entry count with the
+  decoded object count. en.json and zh.json violate that rule. The restore also changes
+  284 additions / 53 removals / 62 value changes relative to origin/main, so it must be
+  reviewed rather than assumed correct. Fix should preserve the intended catalog content
+  but restore canonical one-entry-per-line formatting first.
+- Patch queue local exact CI test command: 150 tests, 38 failures + 3 errors + 30 skipped
+  on Windows, dominated by known autocrlf fixture failures. Three release-notes Build
+  tests also fail locally and are candidates for the three Ubuntu failures, but this is
+  NOT yet confirmed. Do not claim parity with CI.
+- FIX APPLIED locally: engine/dm/ios/Sources/main.m now calls `aoc_locate()` before the
+  mods block. Re-ran the test's exact source extraction: the compiled AOC fixture contains
+  no DM_MODS_DIR, dm_profile or mods_doc references. Engine diff is otherwise unchanged.
+- FIX APPLIED locally: en.json and zh.json `_language` is back on one line; catalog values
+  and key order are untouched. This is an 8-line en / 9-line zh formatting-only diff.
+- PASS after fixes: frontend-qt `test_localization*.py` = 25 tests OK (includes the same
+  flat/one-line/sorted rule as the Mac XCTest); tools l10n/launcher/env = 22 tests OK;
+  engine mod_apply + docs = 13 tests OK; `git diff --check` clean for edited files.
+- The PR is paneiol/NX2Apple#1 (`Mods support`). No CI run exists for origin/main b7c4e334,
+  so there is no direct base-branch CI comparison.
+- Also PASS using the CI's Python version (3.14): test_mod_apply 7/7 OK, localization
+  25/25 OK, tools l10n/launcher/env 22/22 OK. Python 3.14 test_docs has unrelated Windows
+  cp1252 decoding failures; the same mod_apply tests pass on both Python 3.14 and 3.15.
+- The 3 local release-notes Build failures are `[WinError 2]` because their fake `gh` is a
+  `#!/bin/sh` script. That explains Windows, not Ubuntu, so they are not evidence for the
+  3 CI failures.
+- `python tools/engine.py check` still passes on the committed series (58 patches).
+- Still open: test_mod_apply's exact macOS assertion and the identities of patch-queue's
+  three Ubuntu failures. Public HTML exposes step log URLs but those URLs return 404 when
+  logged out; API logs return 403. No exact CI assertion text available yet.
+- DONE: edited 0068 in place (still one patch, same headers, same six files), `engine.py
+  check` passes, and `engine.py sync --force` rebuilt all 58 patches. The previous local
+  engine HEAD was preserved on nx2apple-backup-20261123-124049 by the sync tool.
+- PUSHED: commit 05302319 `Fix AOC fixture isolation and localization formatting` to
+  origin/mods-support (PR #1). Contains only the 0068 AOC placement and en/zh one-line
+  formatting. Pre-commit patch queue passed. STATUS.txt stays untracked.
+- Before that commit, rebuilt engine tests: 20 tests OK, 7 skipped (the 7 AOC tests skip
+  on Windows); all 7 mod_apply tests and all 6 docs tests passed. The AOC fixture source
+  extraction was separately asserted to exclude every mods reference.
+- New CI run for 05302319: tests run 45169597738, in progress. PR scope and app build pass.
+- Linux is available through WSL Ubuntu-26.04 with Python 3.14.4 (same as CI). All 21
+  release-note tests PASS there, confirming their 3 Windows failures are unrelated to CI.
+  Full exact patch-queue command under WSL: 150 tests, 149 PASS, 1 skipped, and only
+  `test_sdk16_tests_keep_runtime_profile_linkage_after_refresh` ERROR because WSL has no
+  `make` executable. There are NO code/test assertion failures in the other 149 tests.
+  This is much closer to Ubuntu CI than Windows and suggests the 3 old patch-queue failures
+  may be resolved or specific to the `make` probe. Inspecting that test and the new CI run.
+- Fresh CI annotations for 05302319: AOC IS FIXED (test_aoc_layouts.py no longer fails);
+  Tool tests now fails ONLY dm/tools/tests/test_mod_apply.py. Patch queue still exits 1
+  with the same test-summary shape (3 failures previously reported by the user), with no
+  per-test annotations. Mac launcher is still running at this checkpoint.
+- Downloaded/extracted Ubuntu make 4.4.1 under .ci-tools/ (no system installation).
+  The formerly blocked HostTestRules make probe passes with it. test_mod_apply is also
+  7/7 OK under WSL Linux Python 3.14.4. Its CI failure is thus macOS-specific, not a
+  Windows-vs-Linux parser issue. .ci-tools is scratch and will be deleted before the response.
+- CONFIRMED: full exact patch-queue suite under WSL + local make = 150 tests OK, 1 skipped
+  (ripgrep absent), in 35.6 s. Therefore the 3 Ubuntu CI failures depend on the GitHub CI
+  environment or a fresh-checkout difference, not ordinary Linux behavior. Next rerun uses
+  CI=true and GitHub environment variables to reproduce those branches.
+- Fresh Mac launcher job 137675417037 still FAILS after the JSON formatting fix, so there
+  is at least one more launcher regression (likely catalog content vs the restored files,
+  or an engine-reading test). Only the generic process-exit annotation is public.
+- CONFIRMED additional Mac launcher regression: LocalizationFilesTests.
+  testEveryShippedLocaleKeepsTheCompleteEnglishKeySet requires EVERY shipped locale to
+  have the full English key set. Current key counts: en/zh 2467 text keys, every other
+  locale 2466, and the only missing key in de/es/fr/it/ja/ko/pt-br/sv is `data.mods`.
+  The Qt localization tests permit fallback and therefore did not catch this Mac rule.
+  Fix: add a translated `data.mods` entry to all 8 missing locale files, sorted in place.
+- ROOT CAUSE CONFIRMED for all 3 patch-queue failures: rerunning under WSL with
+  CI=true, GITHUB_ACTIONS=true and GITHUB_REPOSITORY=paneiol/NX2Apple reproduces exactly
+  3 failures / 150 tests. They are:
+  Manifest.test_the_experimental_channel_has_no_app_and_its_own_source
+  Manifest.test_the_manifest_has_every_field_the_launcher_decodes
+  ReleaseCandidate.test_the_candidate_manifest_is_the_stable_manifest_of_the_release_under_its_own_tag
+  All three expect release source URLs under LNPANDY/NX2Apple but get paneiol/NX2Apple.
+  Without GITHUB_REPOSITORY the exact same 150 tests all pass. This is fork-CI behavior,
+  not a mods regression. Production intentionally defaults --repo to GITHUB_REPOSITORY to
+  support fork releases, so do NOT hardcode the tool back to LNPANDY. Minimal fix applied:
+  the Manifest and ReleaseCandidate test fixtures explicitly set the canonical repository,
+  with environment restoration already present. This keeps fork CI from changing fixtures.
+- Locale fix applied locally: all 10 locale files now have exactly 2467 text keys including
+  data.mods. 25/25 localization tests pass, diff check clean. Not committed yet.
+- FIX VERIFIED for patch queue: after the two fixture-environment lines, the exact 150-test
+  command under WSL with CI=true, GITHUB_ACTIONS=true, GITHUB_REPOSITORY=paneiol/NX2Apple
+  and local make = 150 tests OK, 1 skipped. This reproduces then resolves the exact 3 CI
+  failures. Production release_manifest.py is unchanged.
+- PUSHED ad8f1c98 `Fix fork manifest tests and complete mods translations` to
+  origin/mods-support: 8 locale files, one data.mods line each, plus 2 environment-isolation
+  lines in tools/tests/test_release_manifest.py. Pre-commit had nothing to check.
+- PUSHED db20900b `Show engine test assertions in CI annotations`; next Tool tests run will
+  expose FAIL/ERROR blocks publicly. Independent analysis also found a concrete likely cause:
+  MODULE_DIR_NAMES + PATCH_DIR_NAMES probe both lowercase and capitalized spellings. On
+  case-insensitive APFS both is_dir() calls succeed for one physical directory. resolve()
+  preserves spelling on POSIX, so file-level dedup misses it. Discovery.test_layouts expects
+  .../e/exefs/main but the second scan can leave .../e/ExeFS/main, and PosixPath comparison
+  fails on macOS. WindowsPath comparison is case-insensitive, hiding the same duplicate.
+  REPRODUCED exactly under WSL on the Windows-hosted filesystem: one main.ips becomes two
+  Patch objects, paths ending exefs/main.ips and ExeFS/main.ips. This combines POSIX path
+  semantics with a case-insensitive filesystem, matching default APFS. Native Windows only
+  finds one because WindowsPath.resolve() canonicalizes case. Planned fix: dedup candidate
+  DIRECTORIES with Path.samefile() before traversal and assert one patch per one-file mod.
+  This fixes behavior, not just the test's path spelling.
+- test_mod_apply reasoning so far: all paths are ordinary pathlib POSIX operations, tests
+  pass on Python 3.14 Windows and Linux and on Python 3.15 Windows. No environment reads,
+  no platform branch, no native code. Exact macOS assertion remains necessary; guessing a
+  code change would risk hiding rather than fixing the bug.
+- Added a failure-only diagnostic to the Tool tests loop and pushed it as db20900b.
+- Implementing the confirmed case-insensitive-directory fix now: candidate directories are
+  deduplicated with Path.samefile() before traversal. Added regression assertions that mods
+  b and d each yield exactly one patch. On a case-sensitive filesystem both differently
+  named real directories can still coexist; samefile() only merges aliases of one directory.
+- VERIFIED: all 7 mod_apply tests pass on native Windows and under WSL with TMPDIR forced to
+  the Windows-hosted checkout (case-insensitive + POSIX paths), which previously reproduced
+  the duplicate discovery. Native Windows also passes. Updating 0068 from 908/-7 to 916/-7:
+  8 net new lines in newly added files (6 net in mod_apply.py, 2 assertions). New-file hunk
+  lengths are corrected to 589 and 165; `git apply --stat` independently confirms 916/-7.
+- Rebuilt engine again from updated series (backup nx2apple-backup-20261123-174947). A native
+  test invocation accidentally used root and produced only `ModuleNotFoundError: dm`; rerun
+  from engine/ was rerun correctly: 13/13 OK. WSL case-insensitive verification also
+  completed: 13/13 OK in 204.189 s (7 mod_apply + 6 docs). No test failures remain locally.
+- PUSHED 4ed94bff `Deduplicate mod folders on case-insensitive filesystems` to
+  origin/mods-support. Pre-commit engine.py check passed (58 patches). .ci-tools removed.
+  This commit is the confirmed mod_apply/APFS fix and regression assertions in 0068.
+- CI CONFIRMATION of mod_apply root cause: db20900b's new diagnostic shows
+  `FAIL: test_layouts`, line 73, `.../e/ExeFS/main != .../e/exefs/main`, exactly as
+  reproduced locally. 4ed94bff fixes that directory alias by identity. Patch queue is GREEN
+  on db20900b and on current 4ed94bff, confirming the GITHUB_REPOSITORY fixture fix.
+- Current run 45228440209 for 4ed94bff: Tool tests, Mac launcher, Build check and Host/iOS
+  are in progress. Stack, Triage, Patch queue, Release notes, Changed areas and Qt are green.
+- Build check and host/iOS checks pass again. Tool tests is narrowed to mod_apply only.
+- Passing CI checks: Build check, Host tests / iOS shell package / unsigned iOS app,
+  Qt front end (frontend-qt tests), PR scope, Release notes lint, Triage script tests.
+- Current action: restoring workspace state, inspecting GitHub Actions run status
+  if publicly readable, and reading the 3 failing test suites locally.
+
+RESUME
+------
+FINAL CI STATE CONFIRMED via API for run 45228440209 / 4ed94bff: all 10 tests-workflow
+jobs succeeded, including Tool tests, Mac launcher, Build check, Host/iOS, Patch queue and Qt.
+User also sees 13 successful checks, 4 skipped app-packaging jobs, and no PR conflicts.
+
+NEW USER REQUIREMENT / possible workflow mismatch:
+User wants iOS Documents/mods/<one folder per game>, puts mods there, and expects PC
+NX2Apple to translate code mods so they can modify game behavior. User asks whether PC
+translation is necessary. Current implementation was intended to do code-mod rewriting,
+but I must verify whether it reads mods from the iOS device folder or only from a PC setting.
+Inspecting model.py, build_app.py, driver.py and iOS main.m before answering. Do not merge.
+
+REQUIREMENT CLARIFIED AGAIN: user wants NO whole-game rebuild whenever adding a mod, while
+also keeping Documents/mods/<game> and PC code-mod translation.
+Actual implemented behavior and limits:
+- iOS creates Documents/mods/<title ID> and the host reads RomFS overlays there live. These
+  data mods need no PC and no rebuild, only restarting the game.
+- PC NX2Apple has a modsPath setting and mod_apply prepares/replaces modules, applies
+  IPS/pchtxt after rewriting, bundles RomFS parts, and rebuilds/reuses cached extraction and
+  shaders. It does NOT automatically import mods from the iOS device's Documents folder.
+- Code mods in Documents cannot simply be loaded by the stock iOS app: executable pages must
+  be signed, so new native game code requires PC rewriting, embedding/linking and a newly
+  signed/installed IPA. Data extraction and shaders need not be rebuilt, but the executable
+  and IPA must be replaced. A no-rebuild native code mod is not possible under the normal
+  sideloaded-iOS signing model without a fundamentally different JIT/interpreter design.
+Should explain this honestly, not promise live native code mods.
+
+NEW IMPLEMENTATION REQUEST (after green CI):
+Add a NEW Mods tab to the Windows/Qt UI, separate from the normal game Build tab. It should
+let the user import a game's mods from iOS Documents/mods/<title ID> to PC and compile code
+mods through the incremental rewrite/link/IPA path, reusing game extraction and shaders.
+Ordinary RomFS mods still work on device without compilation. Native code mods require the
+new signed IPA. Keep the previous per-game folder behavior and code-mod support.
+Work started: inspect existing Qt navigation, device file transfer and build entry points.
+Should add focused tests and keep CI green. No design claim yet that this is a small change.
+
+DESIGN: fourth nav page `mods`, game selector + mods root + Import from iPhone + Compile mods.
+Import uses `python -m pymobiledevice3 apps pull <bundle> /Documents/mods/<tid> <staging>`,
+then merges into the PC root without deleting unrelated mods. ensure_device_support installs
+pymobiledevice3 into the app's existing build venv only if absent. One-game bundle is
+org.nxnative.<lowercase tid>, shared/framework reads shell.json bundleID with org.nxnative.shell
+fallback. IMPORTANT correction from pipeline exploration: use `start_fast_refresh()`, NOT
+start_build(). It stages the persistent build seed without NSP/keys, exports DM_MODS and the
+selected DM_TITLE_ID, rewrites code mods, reuses shaders, incrementally compiles/links and
+exports the IPA. Qt has no device IPA installer, so completion still means reveal IPA and
+reinstall over the same bundle ID with the user's sideloader. No automatic RomFS transfer for
+code-only mods. Shared frameworks do not bundle the RomFS overlay, but device Documents mods
+stay live there anyway.
+Added nspb_qt/mods.py and tests/test_mods.py (pure Python, no device, no PySide dependency).
+Device review correction: shared shell's actual remote is Documents/games/<tid>/mods, NOT
+Documents/mods/<tid>. One-game uses the latter. Should pass shared layout explicitly and merge
+staging/mods (shared) vs staging/<tid> (one-game). Also match team-suffixed installed bundle
+IDs where possible and pass an explicit UDID for multiple devices if the CLI supports it.
+The UI/model tests currently prove import wiring and fast_refresh invocation, not real hardware.
+Progress: 9 test_mods tests PASS, including shared path, team suffix, explicit UDID env and UI
+fast_refresh call. pymobiledevice3 pinned to current PyPI 11.63.1 (requires Python >=3.9).
+Importer now stages existing destination + imported files into `merged`, renames old to
+`previous`, swaps atomically and restores on failure. Added a disk-full merge test to prove
+the old tree stays. Device support now falls back to Model._make_venv before installing the
+pinned package, rather than blindly using a system interpreter. First setup needs network
+when the packaged offline wheels do not include pymobiledevice3. No real hardware test yet.
+Regression results: test_swift_parity 30/30 OK. test_fast_refresh_cache 21/23 OK, 2 known
+Windows path failures (default seed root macOS path expected; /cand vs \\cand prefill), not
+caused by this change. test_build_failure moved to background. Full Qt suite under WSL started
+with output in .qt-wsl.log. Also validating pymobiledevice3 11.63.1 CLI in .mods-test-venv,
+an isolated scratch venv inside the checkout, including apps pull help and usbmux list.
+Both long commands were terminated by the 120 s tool limit (not test failures). Full Qt log
+was partial and pip was nearly done. Rerun with longer timeouts after final edits.
+Robustness edits: apps list receives the same UDID as pull, device package version is checked,
+and start_mod_import catches unexpected exceptions so mods_import_running always clears.
+Focused suite now 11/11 OK. Real pinned CLI `apps pull --help` works and `usbmux list --simple`
+returns [] with no hardware attached. Full WSL suite: 630 tests, 5F+1E+66 skipped. Four are
+missing capstone/unicorn, one missing LLVM probe, one shared test outcome empty in that
+dependency-poor environment. No Mods-specific failure. WSL had no venv/pip, so pip and CI's
+exact lz4/capstone/unicorn wheels were installed into .ci-qt-packages with --target. Second run:
+630 tests, 3F (shared test [], LLVM probe, child capstone relative PYTHONPATH). Third run uses
+an absolute PYTHONPATH. Native Windows already passes the shared Swift-parity case. Third run
+still has only the same 3 environment failures: shared test [] in WSL, LLVM compiler probe,
+and child-process capstone import under the Windows shim. 627/630 tests otherwise pass, 65
+skip. No Mods-specific failure. Scratch venv/packages/get-pip/log removed before commit.
+FINAL local checks after cleanup: test_mods 11/11 OK, localization 25/25 OK, py_compile and
+git diff --check OK. Committing the new Mods tab now. It imports per-game device mods through
+pymobiledevice3, supports shared/one-game paths and team suffixes, merges atomically, and uses
+start_fast_refresh for code mods. Real hardware import remains untested (no device attached).
+PUSHED 5322618d. Final review follow-up: shared path Documents/games/<tid>/mods is CONFIRMED
+correct by frontend-ios/Sources/ShellHost/GameMods.swift and EngineLaunchPlan.swift, so do not
+change it to the one-game path. Follow-up implemented per-game output kind, output dir fallback,
+import/build mutual exclusion, invalid-title filtering and snapshot shared kind in worker.
+13/13 test_mods tests pass. Build buttons also refresh when import state changes. Final review
+concerns addressed except no multi-device picker and no real hardware validation.
+PUSHED c44d0af0 `Align mod imports with each game's output`. Final local results: 13/13 Mods,
+25/25 localization, 30/30 Swift parity. As of this checkpoint no Actions run is listed for the
+full SHA c44d0af0eb93c4efd0fffd87bb3f11de3e644750, so latest CI is NOT yet claimed green.
+
+HOW TO USE: open the new Mods tab, choose a game, use Import from iPhone (USB, unlocked/trusted,
+iTunes or usbmuxd on Windows) or choose the PC mods folder, then Compile mods. The compiler uses
+the build seed and does not need original NSP/keys. Reinstall the resulting IPA over the same
+bundle ID. Shared path Documents/games/<tid>/mods and one-game Documents/mods/<tid> are supported.
+No physical device was attached here, so hardware import/install is the remaining user validation.
+
+GITHUB ACTIONS RE-ENABLED (2026-11-24)
+--------------------------------------
+The user reported Actions works again, so the CircleCI port was abandoned before commit:
+a draft .circleci/config.yml (patch-queue, qt, triage, release-notes on cimg/python:3.14)
+and its local check scripts were deleted; nothing CircleCI-related is in the repository.
+The two Mods commits (5322618d, c44d0af0) were pushed while Actions was off, so GitHub never
+created runs for them. Pushed empty commit 5dab1c95 "Re-run CI now that GitHub Actions is
+available again" to trigger tests / build-mac-app / labeler on PR #1 via pull_request sync.
+A local watcher is polling the API for the run of 5dab1c95 and will report each job.
+STATUS: CI for the Mods tab still unverified at this line; do not call it green.
+
+CI RUN 45349129021 (commit 5dab1c95, PR #1)
+------------------------------------------
+GREEN: Build NX2Apple (Qt, Windows), Build the NX2Apple app (macOS), PR scope, PR labeler,
+and 9 of 10 `tests` jobs (patch queue, stack, triage, Qt front end, release-note lint, changed
+areas, build check, host tests, tool tests).
+RED: one job, "Mac launcher (frontend, swift test)", step Tests. Exactly two assertions:
+  GermanLocalizationTests: nav.mods and mods.heading are "Mods", the English text.
+  FrenchLocalizationTests: the same two keys, whose English text is left as is.
+Cause: the German and French catalogs legitimately use the word "Mods" (as nav.builds already
+did), but both Swift tests keep an explicit sameAsEnglish allowlist, so a new key that reads
+the same fails until it is listed. The Qt catalogs and every other language were correct.
+Fix: added "nav.mods", "mods.heading" to the allowlists in
+frontend/Tests/NX2AppleTests/GermanLocalizationTests.swift and FrenchLocalizationTests.swift,
+with a comment; no translation changed. Re-ran both Swift checks emulated from frontend/l10n:
+German and French now have no unallowed same-as-English key (French set equality exact),
+and .check-l10n.py reports 0 problems over the 15 new keys in all 10 languages.
+STATUS: fix pushed in this commit; new CI run pending, not yet green.
+
+PC-ONLY MODS TAB + DIRECT MOD FOLDER (2026-11-24)
+------------------------------------------------
+User report with screenshot: Compile mods stayed disabled for the picked folder
+C:/Users/Utente/Downloads/zelda_hood_down/Zelda Hood Down (exefs/1.0.1.pchtxt, 1.0.2.pchtxt,
+1.1.0.pchtxt), and the user does not want iPhone import at all, only picking a mod on the PC.
+Root cause 1 (Qt only): mods.game_mods_dir() always appended <title ID> unless the picked folder
+was already named like one, so has_mod_files() looked in "Zelda Hood Down/01008CF01BAAC000" and
+found nothing. The engine was already correct: mod_apply.resolve_root() falls back to the picked
+folder itself. mods.game_mods_dir() now mirrors resolve_root() (<root>/<tid>, <root>/contents/<tid>,
+else the picked folder), so a downloaded mod chosen directly enables the button.
+Root cause 2 (engine, would have failed next): mod_apply.discover() parsed every pchtxt in exefs/,
+so the two files for other game versions raised ModError (no module matches their @nsobid-, and the
+game has several modules). Now a pchtxt whose @nsobid- matches no module of the game is logged and
+skipped, as Atmosphere applies patches by build ID; a file named <module>.pchtxt still fails on a
+build mismatch because there the player named the module. Exported as
+patches/0069-mods-apply-only-the-pchtxt-of-the-game-s-own-bui.patch (series 59 patches,
+`python tools/engine.py check` ok, engine/ re-synced: generated commit e2157d4, mods commit f6e6e7e).
+Removed the whole iPhone import path on the user's request: Mods page button, model.start_mod_import,
+modsImport* signals, mods_import_running gates, pymobiledevice3 client + device helpers in mods.py,
+their tests, and the five mods.import*/deviceSupportFailed keys in all 10 catalogs. Added mods.folder
+("Mods folder", no longer "optional") and reworded mods.intro / mods.noMods for picking a PC folder.
+DM_MODS still points at the picked folder; iOS-side Documents/mods/<tid> overlay is unchanged.
+Tests: test_mods 7/7 (new: direct mod folder, contents/<tid>, UI compiles from a directly picked
+exefs folder), engine test_mod_apply 9/9 (new: only the matching version's pchtxt applies, two
+skipped; module-named mismatch still refused), localization keys/de/fr/rules/table all pass,
+test_swift_parity 30/30. An earlier parity run failed 3 tests because `tools/engine.py check` was
+running concurrently and the engine tree was mid-rebuild; sequential re-run is green.
+IMPORTANT for the user: this PC has NO build seed (no %LOCALAPPDATA%/nxnative/build-seeds, no
+01008CF01BAAC000_build legacy folder), so Compile mods also needs one normal Build of the game
+first (base game + prod.keys). After that, mods compile incrementally without NSP/keys.
+Note: engine/ HEAD had moved to upstream 18da77e with 6 dirty files before the re-sync (an engine
+update outside this session). Preserved by sync --force as branch nx2apple-backup-20261124-125937
+plus a stash; the committed series is what engine/ now matches.
+
+CI 45395052609 (commit 76b39ac1, PC-only Mods tab): one red job, Mac launcher (frontend, swift test).
+The failure is NOT in the mods change: BuildFooterCompletionTests
+testCompletionDeadlineSurvivesHidingAndResetsForNewWork, line 16 XCTAssertFalse(timer.expired), a
+wall-clock test (0.08 s dismissal, 20 ms sleep, cancel, then assert not expired) that a loaded macOS
+runner can lose. My diff touches no Swift source; the previous commit 34b8a349 ran the identical
+Mac launcher job green (run 45352987051, all 10 tests jobs success). Asked GitHub to re-run only the
+failed job (POST actions/runs/45395052609/rerun-failed-jobs -> ok); watcher follows the result.
+If it recurs on an idle runner, the fix belongs in that test's timing, not in the mods code.
+Note for API access on this machine: `git credential fill` needs `username=paneiol` in its input,
+otherwise the helper tries to prompt and hangs; job logs also need the auth header dropped on the
+redirect to blob storage.
+
+CI GREEN on 76b39ac1 (2026-11-24 17:51 local). Re-run of the failed Mac launcher job passed:
+tests run 45395052609 = success, all 10 jobs (Mac launcher, patch queue, stack, tool tests, triage,
+Qt front end, release notes lint, changed areas, build check, host tests). Build NX2Apple (Qt,
+Windows) 45437869393 success, Build the NX2Apple app (macOS) 45395052506 success, PR scope and PR
+labeler success. So the BuildFooterCompletionTests timing failure was a one-off, no code changed for
+it. PR #1 (mods-support) is CI-verified with the PC-only Mods tab and patch 0069.
+Remaining, not CI-coverable: one normal Build of the game on this PC to create the seed (none exists
+yet), then Compile mods with the picked Zelda Hood Down folder, sideload the IPA over the existing
+app, and check the hood in game. PR is NOT merged, per instructions.
+
+SHARED IPA FONT COLLECTION FIX (2026-11-24)
+-------------------------------------------
+The user's BOTW shared build reached shell export, then failed in make_shared_fonts.py with
+fontTools.ttLib.TTLibFileIsCollectionError: specify a font number between 0 and 1. On this PC
+win.toolchain.std_font() selects C:\Windows\Fonts\msyh.ttc (Arial Unicode MS is absent). That is a
+collection: member 0 Microsoft YaHei Regular, member 1 Microsoft YaHei UI Regular, each 29,905 cmap
+entries. cut() called TTFont(src) without fontNumber, so fontTools refused it.
+Fix: TTFont(src, fontNumber=0), valid for both TTC and ordinary TTF. Added a synthetic two-face TTC
+regression test proving member 0 is used. Exported patches/0070-shared-fonts-accept-a-windows-ttc-
+source-font.patch; series is now 60 patches and engine/ is synced. engine test_make_shared_fonts:
+6 tests OK (1 macOS-only skip). Also ran make_shared_fonts.build with the exact machine inputs
+msyh.ttc + ARLRDBD.TTF: all six fonts generated (standard 8102 chars, Chinese simplified 7806,
+Chinese ext 14648, Chinese traditional 14071, Korean 5624, Nintendo ext 30 glyphs).
+The installed packaged app is not modified; it needs this one-line fix or a package containing it.
+Push f06385bd to origin/mods-support completed (76b39ac1..f06385bd). CI watcher started; result not yet claimed.
+CI GREEN on f06385bd: tests run 45542645006 success (all 10 jobs, including patch queue, Qt, tool tests,
+Mac launcher and host/iOS checks); Build the NX2Apple app (macOS) 45542644899, PR scope and labeler
+also success. Shared-font TTC fix is CI-verified.
+
+USER-REQUESTED BOTW WORK CLEANUP (2026-11-28)
+---------------------------------------------
+The previous BOTW build could not be continued. Deleted only the generated folder
+C:\Users\Utente\Downloads\The Legend of Zelda Breath of the Wild [01007EF00011E000][v0]\01007EF00011E000_build
+after verifying its exact literal path, no active build, and no original packages at its top level.
+No per-game seed existed. No mirrored shell framework or game-named IPA existed. The original base
+NSP remains (14,476,288,345 bytes); update/DLC/keys/mods/shared app were not touched.
+
+WINDOWS FAST-REFRESH REPAIR (2026-11-28)
+----------------------------------------
+The user's BOTW --from-seed failed while adopting the legacy work folder:
+"staged seed validation failed: directory loop inside seed: ...staging.../html".
+Root cause 1: on Windows DirEntry.stat(follow_symlinks=False) returns st_dev=st_ino=0 for every
+subdirectory, while os.lstat(path) returns the real unique IDs. The validator treated html0/html1 as
+a cycle. build_seed.py now uses os.lstat; regression test simulates zero DirEntry IDs. Patch 0071.
+The real adoption then exposed two RomFS image-reader bugs, fixed together in patch 0072:
+- romfs._resolve split abspath only on '/', so Windows child paths such as b-....img/file.json did
+  not resolve into the image. It now normalizes os.sep first.
+- Windows has no os.pread; _File.readinto now falls back to lseek+read (each reader owns its fd).
+- The fd must include O_BINARY on Windows; text mode collapsed CRLF and desynchronized indexed
+  offsets, producing an extra byte from the next read.
+Tests: focused build_seed 2/2 and RomFS 5/5 pass after sync. The complete real BOTW legacy adoption
+now succeeds: seed at %LOCALAPPDATA%/nxnative/build-seeds/01007EF00011E000, 3,879,548,769 bytes,
+ExeFS + shader pkg/ios + metal sources + tables, chain 03a3ac831bfb, gfx nvn, v1114112, app 1.9.0.
+A second inspect_seed on the published seed is also valid. The installed packaged app still needs
+the updated engine scripts; this session created the seed but did not modify that packaged copy.
+Push 7562c243 to origin/mods-support completed (f06385bd..7562c243). CI watcher started; not yet green.
+CI GREEN on 7562c243: tests 46163378577 success (all 10 jobs), Build NX2Apple (Qt, Windows)
+46164285573 success, macOS app 46163378611 success, PR scope and labeler success. Windows
+fast-refresh fixes 0071/0072 are CI-verified. Real BOTW seed adoption remains valid locally.
+
+FAST-REFRESH ARCHIVE DISCOVERY + SHARED LIBRARY REPAIR (2026-11-28)
+------------------------------------------------------------------
+The seed created by the manual BOTW adoption initially had romfs_identity=None, so --from-seed
+stopped with "--from-seed without a local RomFS requires romfs_identity". The user's archived image
+was at games/The Legend of Zelda Breath of the Wild/The Legend of Zelda Breath of the Wild.img
+(17,117,848,088 bytes including MSL trailer; base size 15,131,699,782, .id present). Re-ran adoption
+with img_path: seed now valid and records DMROMFSID1 size=15131699782 index=e6eb4caf5ab062d4.
+Launcher root cause: find_romfs_candidates guessed games/<raw game name> and missed the sanitized
+archive folder. It now also uses post_build_cleanup.reusable_romfs_images (.titleid/.id), and shared
+fast refresh passes --romfs-from just like mac-app. Added sanitized-folder and shared-argument tests;
+new test mocks pack_archive so no real shell export can occur. Focused tests pass; test_mods 7/7.
+test_fast_refresh_cache full run has only the two known native-Windows path-expectation failures
+(default_seed_root macOS path, /cand vs \cand), unchanged.
+
+SHARED IPA MISSING-GAMES REPAIR + AMIBO ASSESSMENT (2026-11-28)
+---------------------------------------------------------------
+The new BOTW-only IPA came from shellRoot pointing at Temp/tmp6dg3g5oc/shell_cache (a test shell
+cache). The real default shell at %LOCALAPPDATA%/NS Port Builder/shell still held Pikmin 4, Echoes
+of Wisdom and Mario Odyssey. Cleared the shellRoot setting, backed up shell.json as
+shell.json.pre-botw-merge-20261128, and used the normal export_shell merge with the BOTW framework
+and packaged DmShell.app template. Result: default export/NX2Apple.ipa, 2,477,483,318 bytes; manifest
+and ZIP both contain all four frameworks (Pikmin, Echoes, Odyssey, BOTW). Future builds use the real
+shell again. A Documents scan is unnecessary and would be a second source of truth.
+Amiibo is NOT a small addition: hle_sdk16.c currently has only the no-tag path; every Mount,
+TagInfo, CommonInfo, application-area and settings call returns tag-not-found, and activate/deactivate
+events are never signalled. A real Documents/amiibo picker needs virtual tag parsing and state,
+mount/model/register info, read/write application areas, event lifecycle, an iOS picker and gameplay
+validation. No frontend NFC code exists and the bundled third-party tree has no drop-in C amiibo
+implementation. Per the user's "only if not a lot of work" condition, do not implement a stub.
+CI GREEN on 52d3414d: tests 46180554324 success, macOS app 46180554325 success, PR scope
+46180554326 and labeler 46180552806 success. No new Windows Qt build was triggered for this commit.
+
+AMIBO FORK RESEARCH (2026-11-28)
+--------------------------------
+The user was right: working virtual-amiibo implementations exist and change the estimate.
+- seedds/nxnative PR #1991 (Atomsk-debug): ~450-line host side. dm/host/amiibo.h, hle_sdk16.c,
+  hle_mii.c, t_amiibo.c/t_nfc. DM_AMIIBO is a 16-hex amiibo ID or a file containing one. Stable
+  NTAG215 UID, mount/model/common/register info, .area persistence, events. No raw dump/key.
+  Extended application area and settings applets remain open; PR itself had not run a game.
+- cheemu21/kid-with-sword-remake PR #4: cherry-picks that host and adds an iPhone-tested
+  GameMenu.swift picker (~22 lines), Documents/amiibo.txt selection, and fixes ModelInfo layout
+  (character big-endian, variant, series, little-endian numbering). Device-tested on Ocarina of
+  Time; includes game-specific amiibo.tsv (35 accepted IDs) and tests.
+- peterkmet/nxnative main: separate ~1,000-line Ryujinx JSON virtual amiibo + Mac picker,
+  hle_nfp.c/hle_mii.c/front_mac.m/t_nfp.c. Uses JSON, not raw .bin.
+- seedds issue #860 is only an iOS scope proposal (C++ core, not integrated), not a drop-in.
+No inspected implementation accepts the user's exact Documents/amiibo/*.bin|*.nfc format. Best
+port path: Atomsk host + corrected ModelInfo + GameMenu picker, then a small raw-dump reader
+(NTAG215 ID at 0x54, .nfc format validation) and picker listing the folder. Still staged work,
+not a one-line cherry-pick, but no longer from scratch. BOTW 1.9.0 is a sensible first target.
+
+MOD ISSUE RESOLVED (2026-11-29)
+-------------------------------
+The shared IPA contained no mods/ entries by design for a shared-shell RomFS mod. The user then copied
+the mod onto the iPhone and confirmed it works. No engine or launcher change was needed. The earlier
+shared-library export remains valid: all four games are in the default NX2Apple.ipa.
+Amiibo implementation is next; BOTW audio crackling is deferred until after it.
+
+AMIBO IMPLEMENTATION (2026-11-29)
+---------------------------------
+User asked to proceed with raw .bin/.nfc support. User files are Flipper NFC text dumps (3505 bytes),
+not raw binaries: Page 21+22 gives the ID (Link Archer 0100000003530902, Mario 0000000000340102).
+Ported Atomsk PR #1991's host into engine as one commit, with PR4's corrected ModelInfo and current
+line endings preserved. Added raw .bin ID at 0x54 and Flipper text Page 21/22 selection to amiibo.h;
+original dumps are read-only, areas remain separate. iOS GameMenu lists Documents/amiibo/*.bin|nfc,
+writes the chosen path to Documents/amiibo.txt, and None disables. main.m creates the folder and sets
+DM_AMIIBO. Host tests t_amiibo/t_nfc cover the new formats; Makefile runs t_amiibo. Docs: env switches,
+playing, services and generated symptom index updated. test_env_switches and test_docs pass locally.
+Native Clang cannot compile here (no C library headers); full host/iOS builds must run in CI.
+Amiibo commit f9eaf44a created locally (63 patches, pre-commit queue check green). First push failed
+with DNS "Could not resolve host github.com"; retry needed. Scratch patch/splice files removed.
+Push f9eaf44a succeeded on retry (52d3414d..f9eaf44a). CI watcher started; not yet green.
+
+Amiibo CI f9eaf44a: Build NX2Apple (Qt, Windows) success, macOS app success, host/iOS/tool tests success.
+Only Mac launcher failed, exactly the known BuildFooterCompletionTests line-16 timer flake
+(XCTAssertFalse(timer.expired), 20 ms sleep vs 80 ms deadline), not amiibo code. Rerun-failed-jobs requested.
+Amiibo CI f9eaf44a is GREEN after rerun: tests 46259705862 success (all 10 jobs, Mac launcher
+included), Windows Qt 46261259254 success, macOS app 46259705903 success, PR scope/labeler success.
+Feature is ready for user IPA testing: copy .bin/.nfc into Documents/amiibo, choose in game menu.
+
+AMIBO PICKER MISSING ON WINDOWS (2026-11-30)
+--------------------------------------------
+User's IPA had raw 540-byte .bin files in the right Documents/amiibo folder but no Amiibo row in the
+in-game menu. Root cause found: Windows game frameworks compile frontend-qt/nspb_qt/win/ios/Launcher.m
+instead of engine/dm/ios/Sources/GameMenu.swift, so the Swift picker was not built. Added the same
+picker to Launcher.m (list .bin/.nfc, write selection to Documents/amiibo.txt, None clears), inserted
+before Quit. This is the actual missing piece; no template problem. Mods tests 7/7 pass. The unrelated
+Explorer path test test_reveal_selects_framework_bundle_itself still fails on this machine as before.
+
+GITHUB ACTIONS OUTAGE (2026-11-30 16:00-17:00Z)
+----------------------------------------------
+Commit 7ca47bca (Amiibo picker in Windows in-game menu) runs 46454688987 / 46454689286 /
+46457666845 were cancelled by a GitHub Actions incident, not by code. Confirmed from job data:
+every Linux/Windows job succeeded (Qt frontend, tool tests, patch queue, triage, release lint,
+PR scope, labeler) and only the macOS-runner jobs were cancelled (Mac launcher swift test, host
+tests + iOS package, Mac build check, macOS app build, DmShell template). githubstatus.com now
+reports all systems operational. Rerun-failed-jobs requested for tests and macOS app; the Qt
+workflow already has a fresh queued run. Watching SHA 7ca47bca to completion.
+ROOT CAUSE OF THE macOS JOB CANCELLATIONS (definitive)
+-----------------------------------------------------
+GitHub's own annotation on every killed job of 7ca47bca:
+  "The job was not acquired by Runner of type hosted even after multiple attempts"
+(check runs 142029078665 / 142029078721 / 142029078613 / 142023666066 / 142001548127)
+So the outage is hosted macOS capacity on GitHub's side, not our code: Linux/Windows jobs all
+passed, every job on label xcode-27 sat with runner_name "" for 15 minutes and was cancelled.
+Started .ci-retry.py: requeues the three affected workflows every 10 min (18 attempts) and stops
+when they are all green.
+Side note: the extracted Windows app folder (Downloads\NX2Apple-windows-x64) is no longer on disk
+and C: has only ~6.7 GB free, so a local PyInstaller rebuild needs care.
+
+LOCAL APP PATCHED (no CI needed to test the picker)
+--------------------------------------------------
+Found the app: Downloads\NX2Apple-windows-x64\NX2Apple-windows-x64\NX2Apple (my earlier listing was
+truncated, sorry). Its _internal\nspb_qt\win\ios\Launcher.m was the pre-amiibo copy, and the frozen
+app compiles each game framework from that file at build time, so patching it is enough - no
+PyInstaller rebuild. Copied the repo file over it (backup: Launcher.m.bak-before-amiibo) and both
+now hash-equal.
+Also hardened the picker: stringWithUTF8String for DM_AMIIBO, None ticks when nothing is chosen, and
+the current choice is in the menu title ("Amiibo - Link Archer") instead of the iOS 15+ subtitle.
+Compile-verified locally: clang -fsyntax-only -target arm64-apple-ios26.0 -isysroot
+sdks\iPhoneOS27.2.sdk -fobjc-arc -Wall Launcher.m -> exit 0 (LLVM 23.1.5 at C:\Program Files\LLVM).
+Committed 118fa095; push to mods-support in flight.
+Old CI retry loop stopped; new loop will watch 118fa095 when it is pushed.
+
+AMIIBO SELECTED BUT NO TAG (2026-11-30)
+---------------------------------------
+Root cause: nspb_amiibo_menu used contentsOfDirectoryAtPath:, which returns bare names, so
+Documents/amiibo.txt held "Link Archer.nfc". The host fopen()s that value from the app's cwd
+(dm_amiibo_select, amiibo.h:98), so it never opened the dump and answered no tag. The Swift picker
+was fine because contentsOfDirectory(at:) returns absolute URLs.
+Fix: entries are now [folder stringByAppendingPathComponent:name], so the selection is absolute.
+Committed 0230b3ee; clang -fsyntax-only against iPhoneOS27.2.sdk exits 0; the installed app's
+Launcher.m was updated too, so one more BOTW framework rebuild is all it takes.
+Checked the parser against the user's library with a Python port of dm_amiibo_flipper /
+dm_amiibo_id_sane: 1916 of 1919 files accepted; the three rejects are key dumps (key_retail.bin,
+locked-secret.bin, unfixed-info.bin), not amiibo, so the .nfc format is not the problem.
+
+AMIIBO REAL ROOT CAUSE (2026-11-30, log.txt from the device)
+----------------------------------------------------------
+The user's log.txt had "nfp::Initialize: the host has one NFC device and finds no amiibo tag
+(DM_AMIIBO names one)" and no tag call at all. DM_AMIIBO was never set: the shared shell app starts a
+game through dm/ios/framework/ShellGlue.m (dm_glue_start_game), not main.m's boot_env, so only the
+one-game app set DM_AMIIBO. nfc::IsNfcEnabled therefore answered false and no nfp tag call happened.
+Fix: ShellGlue.m sets DM_AMIIBO=Documents/amiibo.txt and creates Documents/amiibo before
+dm_host_preload_start, like main.m. clang -fsyntax-only -target arm64-apple-ios26.0 against
+iPhoneOS27.2.sdk -Wall -> exit 0. Engine commit fa6b8db, exported as patch 0074, queue check ok
+(64 patches on 0b5fd6020093), engine synced, fork commit ae896a2b.
+The installed app was patched in place too: _internal\nspb_qt\win\ios\Launcher.m and
+engine\dm\ios\framework\ShellGlue.m (backups *.bak-before-amiibo), so a BOTW framework rebuild is
+all the user needs - no new shell template, no CI artifact.
+CI note: hosted macOS runners recovered during the night; tests + macOS app for 0230b3ee went green.
+
+AMIIBO SECOND ROOT CAUSE (2026-12-01, log-2.txt)
+-----------------------------------------------
+log-2 showed "nfp::Initialize: ... finds the DM_AMIIBO amiibo" (so patch 0074 worked) but no
+"nfp: amiibo <id> found". The remaining bug: dm_amiibo_select parsed the CONTENT of the file
+DM_AMIIBO names as a dump/ID, while the picker writes the chosen dump's PATH into
+Documents/amiibo.txt. So the path text was parsed as NFC data and detection found nothing.
+Fix (patch 0075, fork commit 174633bf): dm_amiibo_read does the file parsing and dm_amiibo_select
+follows one indirection - a first line that is neither an ID nor a dump is opened as the dump.
+StartDetection also logs once why no tag was found.
+Verification done locally this time:
+  clang -fsyntax-only -target arm64-apple-ios26.0 -isysroot iPhoneOS27.2.sdk on hle_sdk16.c with
+  the generated BOTW game_profile.h -> exit 0; t_amiibo.c -> exit 0.
+  A Python port of the new selector run against the user's real Link_Archer.nfc: direct ID and the
+  ID through a selection file both 0100000003530902; empty/self-referencing/missing paths rejected.
+t_amiibo gained coverage for the indirection; CI's host tests will run it (macOS runners are back).
+Installed app updated in place: engine/dm/host/amiibo.h, hle_sdk16.c, tests/t_amiibo.c.
+Unique binary marker of this fix, to check a rebuilt framework: "holds no ID and no readable dump".
+
+CLEANUP (2026-12-01): amiibo confirmed working on device (BOTW). At the user's choice deleted the
+BOTW build staging folder (15.70 GB) and the original BOTW .nsp (13.48 GB). Free space 8.8 -> 37.9 GB.
+Kept: games/ extracted image, shader caches, nxnative build seed, shell frameworks, exported IPA.
+
+CI (2026-12-01): 174633bf is green - tests passed on attempt 6, macOS app on attempt 2 (the recurring
+Mac launcher cancellation is the runner/flake, not the code). The Windows Qt workflow only runs on v*
+tags and workflow_dispatch, so it never appeared for branch pushes; that is expected, not a failure.
+Dispatched build-qt.yml on mods-support manually so a clean NX2Apple-windows-x64 artifact with all the
+amiibo fixes exists; .qt-watch.py reports the artifact id when it finishes.
+
+WINDOWS ARTIFACT (2026-12-01): build-qt run 46643360108 succeeded on 174633bf. Downloaded artifact
+15487521959 (NX2Apple-windows-x64, 299 MB; it nests a second zip). Extracted to
+Downloads\NX2Apple-windows-x64-174633bf\app\NX2Apple\NX2Apple.exe. Launcher.m, ShellGlue.m and
+amiibo.h in it are byte-identical to the repo, i.e. all amiibo fixes are in the clean build.
+Both zips deleted after extraction. The old hand-patched app folder is still in place for the user
+to remove once they switch.
+
+FUTURE GRAPHICS IDEA (2026-12-01, user request, not started): investigate an optional ReShade-like
+post-processing path for better colors, reflections and shadows, and whether any ray-traced effect is
+feasible on Metal/iOS. Treat ray tracing as a feasibility question, not a promise: first determine what
+scene data the translated NVN pipeline exposes (depth, normals, motion, material/GBUFFER data), Metal
+RT support on the user's device, frame cost and memory. Prefer practical post-processing (color grading,
+AO, shadow/reflection approximations) before hardware RT. Do after the fork sync and amiibo clock work.
+
+FORK SYNC (2026-12-02): rebased onto LNPANDY/NX2Apple main (155c8c1d), whose queue is pinned to
+seedds/nxnative b2dbe1d4272b. The fork now carries 53 patches (44 from LNPANDY + 9 exported here).
+Upstream's virtual NFC implementation replaces the old custom amiibo.h approach. Added Flipper .nfc
+support, a direct Documents/amiibo .bin/.nfc menu, and a live Clock menu (+1/-1 day, Real time).
+DM_TIME_OFFSET points at Documents/time_offset.txt; user/network clocks, C time and snapshots all use
+it, so BOTW's daily check and save dates agree. Mods tab ported to LNPANDY's segmented Qt UI.
+Validation: engine.py check+sync pass; test_mods 7/7; mod_apply+font tests 15 pass; targeted Windows
+build-seed/RomFS tests 3/3; test_win_cheats_pipeline 10/10; clang iOS syntax checks pass for
+hle_sdk16.c, hle_time.c, t_nfc.c, t_time.c, Launcher.m, ShellGlue.m, front_ios.m and main.m.
+Known unrelated Windows-only test failures remain in release upload tests (missing executable), some
+fast-refresh path assertions and upstream RomFS descriptor-reuse tests. No main push; mods-support only.
+
+PUSH (2026-12-02): sync-lnpandy commits 188cf17e (53-patch engine queue), 0ec130f5 (Qt Mods port),
+cd585507 (Documents amiibo + Clock menus) completed locally. Force-with-lease push to origin/mods-support
+started; CI and Windows artifact still pending. Previous mods-support preserved at local branch
+backup-mods-support-174633bf. AGENTS.md/CLAUDE.md deletions remain uncommitted as before.
+
+PUSH COMPLETE (2026-12-02): origin/mods-support is cd5855077ac63ac69314763885bf0a88f53c106c
+(forced update from 174633bf; backup branch retained locally). PR #1 remains open and unmerged.
+CI watcher started for that SHA. Windows Qt build will be dispatched after branch CI is green.
+
+ADDED NSO MODULE FIX (2026-12-02): the user's BatchCooking build failed because exefs/subsdk9 is a
+full NSO absent from BOTW's main/subsdk0/sdk module list. mod_apply now stages such additions and
+DM_MODS_ADDED carries them through build_ipa_from_nsp.rewrite, both packagers, gen_embed and main.c.
+The app's dm/env.txt records the additions. Pushed e2657c5c, 8936d2fa, 9532bb2d; branch head
+9532bb2dc2112dff70df80232d844f6583a83a9b (54 patches, sync+check green).
+Installed app updated in place (six files, backups .bak-before-added-modules). Real BatchCooking
+subsdk9 passed mod_apply.prepare, patch_nso.py and gen_embed.py; no full framework rebuild run here.
+30-minute status automation deleted at the user's request.
+
+CI FIX (2026-12-02): Tool tests caught a rebase regression in build_seed._verify_no_symlinks_or_unsafe_names:
+using lstat for every file bypassed the large-seed test's DirEntry.stat size override. Restored
+DirEntry.stat for files, kept lstat only for directory identity. Both zero-Windows-ID and >32-GiB
+tests pass. Patch 0095, fork head 27078fe408932b968052cb8c88a65faa186d8d30, 55 patches.
+Installed app's build_seed.py updated too (.bak-before-file-size-fix).
+
+AUDIO CRACKLE ANALYSIS (2026-12-03)
+-----------------------------------
+User logs log.txt / log-2.txt (iPhone, 30 Nov and 1 Dec) are from before the 2 Dec sync to
+upstream b2dbe1d. They show: 48 kHz, 256-frame callbacks (5.33 ms), 4 blocks queued, and
+0 underruns in most windows. The only bad windows are 4000-8000 callbacks: 166-226 underruns
+per 2000, queue falling to 2.2-3.4 blocks, while audren render time stays 0.08-0.10 ms mean.
+That window also holds heavy texture uploads, hybrid pipeline loads and the atomic save
+clone+swap (16.4-17.1 ms). So it is producer starvation / load-time stall, not mixing cost.
+The current base (b2dbe1d) already has render thread THREAD_TIME_CONSTRAINT_POLICY
+(DM_AUDREN_RT, 5 ms period / 1 ms computation), whose log line is absent from both old logs.
+=> First action: rebuild the BOTW framework + IPA from the new app and capture a fresh log.
+   Look for "audren: render thread time-constraint policy ... set" and the underrun windows.
+   Only if underruns persist should NBUF/pacing change; do not change it blind.
+
+METAL-TT PATH FIX (2026-12-03)
+------------------------------
+Root cause found for the runtime pipeline stalls that line up with the BOTW audio underruns:
+the Windows xcrun shim forwarded the offline pipeline archive's script path unchanged.
+metal-tt.exe splits command-line paths on spaces, so for a game folder such as
+".../The Legend of Zelda .../pso/work/bases.mtl4-json" it stopped with
+"Cannot read 'C:\Users\Utente\Downloads\The'", pso_offline marked >8 pipelines failed,
+and the build shipped without the archive. Every base was then compiled on the device
+at first start, in the same window that showed 166-226 underruns per 2000 callbacks.
+Fix: frontend-qt/nspb_qt/win/xcrun_shim.py stages the .mtl4-json script and the -o archive
+into an ASCII, space-free temp folder (TMPDIR/TEMP/TMP point there too), then moves the
+archive back. Validated end to end through the shim on a spaced work folder (1 base,
+143,824-byte archive). Installed shim and app _internal copy updated in place (backups:
+*.bak-before-metal-tt-staging). The BOTW framework + IPA are being rebuilt with the archive.
+
+PIPELINE ARCHIVE, SECOND CAUSE (2026-12-03)
+-------------------------------------------
+The staged metal-tt run got past the space bug and failed in pso_offline.py instead:
+"metal-tt.exe: Architectures not supported for deployment target 'iOS 27.0': 'applegpu_g18p'".
+The Windows shim downloads the current iPhoneOS SDK (27.2 here) while the installed Metal
+Developer Tools are 6.2, whose metal-tt knows applegpu_g18p only up to iOS 26.x. pso_offline
+defaults --os-min to the SDK's major version, so every batch failed and the framework again
+shipped without the archive (BOTW: 15,767 bases, 23 batches).
+Fix: build_app.build_pso_archive asks for the app's own minimum, IOS_DEPLOYMENT (26.0), which
+metal-tt accepts; DM_PSO_IOS_MIN still overrides. Two tests added in test_win.py
+(PipelineArchiveOsMinTest). Committed 85a05b8c and pushed to mods-support.
+The framework is being rebuilt with DM_PSO_IOS_MIN=26.0; next the shell export repacks
+NX2Apple.ipa with the archive. Watch for "pipeline archive bundled with the app: ... opened"
+in the device log; if the phone refuses the 26.0 archive the log says "this system cannot open".
+
+CI: tests run 47152467485 (cbdf9fb5) is red only because the three macOS jobs were cancelled
+(Mac launcher, Host tests, Tool tests); every job that ran passed, including Qt front end and
+the patch queue. No code failure to chase.
+
+GRAPHICS ENHANCEMENT / RAY TRACING (deferred item, code read 2026-12-03)
+-----------------------------------------------------------------------
+The whole frame reaches the screen through one full-screen present pass
+(engine/dm/gfx/msl/present.metal, four routes: SDR, BT.2446 inverse tone map, PQ
+linear, PQ to SDR) with a 16-float uniform block and a separable tent minifier.
+That is exactly where a ReShade-style stack belongs: a new route (or an extra pass)
+can do CAS/FXAA/SMAA, saturation, vibrance, contrast, gamma, a 3D LUT and dither
+without touching the game. Cost on an A-series GPU is small (one 1080p-ish pass),
+and it can sit behind DM_ switches like the existing DM_HDR / DM_PRESENT_UPSCALE.
+The host already runs MetalFX temporal upscaling and NVN2 DLSS (nvn_mtl.m), so
+jitter, history, depth and motion vectors exist for games that use those paths.
+BOTW does not use DLSS, so for it the present sees colour only: true SSAO/SSR would
+need the guest depth buffer kept at present time (doesable, a larger change).
+Ray tracing: Switch titles have no RT content, so there is nothing to accelerate.
+Metal 4 ray tracing could only trace a screen-space depth/normal reconstruction for
+reflections, at iPhone cost and with no denoiser; the realistic "better shadows and
+reflections" route is SSAO + SSR off the depth buffer, not hardware RT. Recommendation:
+ship colour grading + sharpening first (safe, cheap, visible), then evaluate SSAO/SSR.
+
+DEVICE LOG log (2).txt (2026-12-03 18:48) AND THE FIXES
+----------------------------------------------------
+The user's build had the mods, amiibo and clock patches and DM_MODS_ADDED=subsdk9. It loaded
+BatchCooking's subsdk9 and crashed at subsdk9+0x3a0 storing to 0x6969696900000000. That store
+is exlaunch's own abort block (verified by disassembling the mod's NSO), reached from
+exl::hook::Initialize / HookFailed: the plugin cannot install its hooks, so it aborts on purpose.
+Cause: on iOS every module is a section of the signed framework (loader.c remap_at, copy=FALSE),
+and signed code pages cannot be made writable, so code_write.h dm_code_alias_map returns NULL and
+hle_exl.c view_sync writes nothing. The two red lines above the crash (no main.changed.tsv, no
+writable alias of main) are that same limit. Upstream already refuses a mod overlay's code plugins
+on iOS for this reason; the DM_MODS_ADDED path I added let them through.
+Fix (patch 0097): DM_MODS_ADDED is ignored on iOS with a red line saying why; the mod's RomFS
+files still apply, and the same module still loads on the Mac. BatchCooking itself cannot run on
+iOS without a different module loader (anonymous, JIT-entitled code pages instead of signed
+embedded sections); that is a possible follow-up, not done here.
+Also: build_app.py now copies <module>.changed.tsv into the framework with the other rewriter
+tables (the host's code-write checks read them).
+
+OFFLINE PIPELINE ARCHIVE: BUILT
+-------------------------------
+Third and last Windows blocker: pso_offline.py merges the batches with `xcrun ... metal-pack`,
+which the shim did not resolve (exit 127), so the first 75-minute run compiled all 23 batches and
+then threw the archive away. The shim now routes metal-pack to the Metal tools' metal-pack.exe and
+stages its .mtl4a inputs (hard links when possible) exactly like metal-tt's script; verified by
+merging two real batches into a 210 MB archive. 3 new tests, 9 metal_tt/metal_pack tests pass.
+Rebuild reused every compiled batch and merged them in 132 s:
+  pso/bundle/applegpu_g18p.mtl4a = 1,258,862,448 bytes (15,767 bases + 101 compute pipelines,
+  os-min 26.0, metal-tt 32023.850).
+Framework rebuilt with the iOS mod guard and the changed.tsv tables, and the shell export repacked
+C:\Users\Utente\AppData\Local\NS Port Builder\shell\export\NX2Apple.ipa (5.00 GB, 188 entries,
+all four games; the BOTW framework carries pso/applegpu_g18p.mtl4a and the changed.tsv tables).
+Caveat to check on the device: the archive is made for iOS 26.0 because metal-tt 32023.850 cannot
+target 27.x. Upstream notes a device opens only archives of its own OS major version, so an iOS 27
+phone may log "pipeline archive bundled with the app: this system cannot open ... " and compile the
+bases itself. On iOS 26 it should log "... opened in ... ms". Next log will tell.
+Commits f87d94e6 (metal-pack) and 78f018a7 (iOS mod guard + changed.tsv); 57 patches on b2dbe1d.
+
+BATCHCOOKING WITHOUT RUNTIME HOOKS: OPTIONS (analysis, 2026-12-04)
+-------------------------------------------------------------------
+The mod itself is 8 inline hooks: nnMain, PauseMenuDataMgr::cookItemGet,
+removeGrabbedItems, PlayerInfo::GetPlayerPos, nn::hid::GetNpadStates x3 and
+Ui::GetMessage. Its feature (choose N copies of a dish, consume N ingredient sets,
+draw a selector) changes behaviour, so no RomFS/data file can express it. "No hook"
+therefore means moving the interception out of run time.
+
+1) Build-time hook relay (recommended if a rework is wanted)
+   The build patches each hook site to load a callback pointer from a writable page
+   (the rewriter already reserves a 16 KB RW cheat/state page) and branch to it; the
+   trampoline that runs the replaced instructions lives in main's signed patch area.
+   The module then only writes DATA at init (its data section is RW on iOS,
+   loader.c remap_at(... TRUE, READ|WRITE)); no text write, no exlaunch JIT area.
+   Mod changes: replace HOOK_DEFINE_TRAMPOLINE with a relay registration call; the
+   ~400 lines of batch/notify logic stay. Build needs a small manifest (module,
+   build ID, site offset, slot) and patch_nso support for relay sites in main and sdk.
+   Effort: a few days including on-device debugging; also fixes every future mod
+   that adopts the relay. Risk: relocating the displaced instructions at each site.
+
+2) Bake the whole mod into the game image
+   Compile the C++ into main's patch area at fixed offsets (position-relative),
+   resolve its libc/nn imports against the game, no module at run time. Strongest
+   result, but needs a small guest-code linker and per-build relinking: much larger
+   than (1), research-project sized.
+
+3) JIT code memory (no mod change)
+   With the dynamic-codesigning entitlement, anonymous pages can be RW then RX, so
+   the existing mod's hooks work unchanged. NX2Apple's iOS loader maps modules from
+   the signed executable today. Cheapest if the sideload really grants JIT (the user
+   runs LiveContainer); first step is a probe that tries to mmap RW, write, mprotect
+   RX and execute.
+
+Not possible: a data-only mod. Nothing in the game's files says "cook N times".
+Shipped behaviour stays: added code modules are skipped on iOS (patch 0097) and the
+mod's RomFS files apply.
+
+JIT PROBE (2026-12-04)
+----------------------
+Backed up the mod first: "C:\Users\Utente\Desktop\botw cooking mod" -> "C:\Users\Utente\Desktop\botw cooking mod (backup 2026-12-04)"
+(722.2 MB, 2821 files, robocopy /E /SL /XJ, exit 0).
+
+Added a startup probe to dm/host/main.c (engine and the app's engine copy): when a code-mod
+path is configured on iOS (DM_MODS_ADDED, DM_ROMFS_OVERLAY or DM_MODS), it tries twice to run
+anonymous code and logs the answer before any mod loads:
+  - "RW then RX": mmap RW, write mov w0,#42; ret, mprotect RX, execute;
+  - "MAP_JIT": mmap RWX with MAP_JIT, write under pthread_jit_write_protect_np(0), execute.
+Failures are [RED] lines with errno; a fault in the write or the call is caught (SIGSEGV/SIGBUS/
+SIGILL + siglongjmp) and logged, so a refused install cannot crash the game at startup.
+The Mac skips it (its writable alias needs no JIT). Building the BOTW framework + shell IPA now.
+
+JIT probe build (2026-12-04, continued)
+---------------------------------------
+Two build errors, both fixed:
+  - `pthread_jit_write_protect_np` is marked unavailable in the iOS SDK headers, so the
+    probe now resolves it with dlsym(RTLD_DEFAULT, ...) and skips the call if absent.
+  - `__builtin___clear_cache` lowers to `__clear_cache`, which iOS does not link; replaced
+    with sys_icache_invalidate() (<libkern/OSCacheControl.h>).
+Framework built (60,493,296 bytes) and contains the probe strings; repacking NX2Apple.ipa.
+Expected on a normally signed install: both variants RED (no W^X, no MAP_JIT without the
+entitlement), which means the build-time hook relay is the route.
+IPA repacked: 5.00 GB, 188 entries; BOTW framework entry 60,493,296 bytes (14:29) carries the probe
+strings and the iOS mod guard. Ready for the user to install and send Documents/log.txt.
+
+PC PRECOMPILE REMOVED (2026-12-04, user request)
+------------------------------------------------
+Two symptoms, one cause: the offline pipeline archive (pso/applegpu_g18p.mtl4a, 1.26 GB).
+  - "Failed to Sign .../pso/applegpu_g18p.mtl4a": the shell signer (MachOLocalSigner,
+    buildCodeResources) reads every framework resource whole to hash it; 1.26 GB does not fit.
+  - log.txt stops after "shell: saved framework state", before any module loads: the iOS host
+    maps an archive in the app container into memory whole, so the process dies opening it.
+Fix (user's call, and the right one): Windows builds no longer make the archive.
+  - frontend-qt/nspb_qt/win/driver.py: device_builds_pipelines() injects `--gpu none` unless
+    the user passes --gpu or sets DM_PSO_GPUS.
+  - frontend-qt/nspb_qt/win/build_app.py: build_pso_archive() now runs only when DM_PSO_GPUS
+    names architectures; the profile's pso_mtl4 key no longer turns the PC precompile on.
+  - The device compiles the same bases in its prepare step (DM_PSO_PREBUILD=1, unchanged).
+  - Tests: PipelineArchiveOsMinTest updated (+ no-archive case), DeviceBuildsPipelinesTest added;
+    6/6 pass.
+Rebuilding the BOTW framework + shell IPA without pso/ now.
+Rebuilt without pso: framework 62.1 MB / 29 files; IPA 4.55 GB / 184 entries, BOTW framework
+entry 65,104,251 bytes with no pso/ entry; JIT probe and iOS mod guard still present.
+User should install this IPA; if the shell still points at the old on-device framework
+(Documents/Applications/org.nxnative.shell.app), removing that folder (not Documents/Data,
+which holds saves) forces the new one to be copied.
+
+BOOT STOP ISOLATED (2026-12-04, log (3).txt)
+--------------------------------------------
+Without pso/ (DM_PSO_BUNDLE absent) the log still stops at the same line, "shell: saved framework
+state", so the archive was not the boot blocker. The only new code between that line and the next
+log line is the JIT probe, and its first version EXECUTED unsigned code: on iOS without the
+dynamic-codesigning entitlement the kernel does not fault on that call, it kills the process
+(SIGKILL, uncatchable, no log line). That matches a log that ends exactly there.
+Fix: the probe no longer executes anything. It asks the kernel at map/protect time instead:
+  - mmap RWX with MAP_JIT -> "MAP_JIT accepted" (only granted with dynamic-codesigning) or a RED
+    "MAP_JIT refused: ... (no dynamic-codesigning entitlement)";
+  - mmap RW then mprotect RX -> "anonymous RW pages can be made RX (not executed)" or RED.
+Also added "host: preload start (argc=N)" as the first line of host_preload, so the next log
+shows whether the preload thread runs at all if the game still does not boot.
+Rebuilding and repacking.
+IPA repacked 16:29: BOTW framework 60,492,864 bytes, no pso/, old execution string gone,
+new strings present ("host: preload start", "MAP_JIT accepted/refused", "anonymous RW pages can
+be made RX (not executed)"). Ready for the user to install and send the new log.
+
+RELAY OFFSET INVESTIGATION (2026-12-04, continued)
+--------------------------------------------------
+The removed-item locator's constant was wrong for this build: the grabbed-item array is at
+manager+0x444a0, formed as `add xN, x0, #0x44, lsl #12` (value 0x44000) followed by
+`add xN, xN, #0x4a0`. locator.cpp instead searched for add-immediate 0x444000, which occurs
+zero times, so removeGrabbedItems could never resolve. With 0x44000 the old smallest-function
+heuristic selects main+0xd9a598, but that function has no direct B/BL callers and no pointer-table
+reference found so far; it must not be used until relocation/vtable evidence confirms it is live.
+The other save-calling candidate, main+0xd9f0e8, has one caller at main+0xda47ac. Continuing
+through the cooking call paths before writing the relay manifest.
+
+Resolved: removeGrabbedItems = main+0xd94374. It computes manager+0x44488, clears the five
+GrabbedItemInfo slots at manager+0x444a0..+0x444e0 (0x10-byte stride), removes their pouch
+entries, and calls saveToGameData once. It has five direct B/BL references (0x81b140, 0x978024,
+0xb22ac8, 0xc764f0, 0xc94f78). The earlier smallest-function choice was a false positive caused
+by treating following leaf routines as part of one function. All eight relay sites are now known.
+
+DEFERRED DISPLAY FEATURES (user request, after BatchCooking)
+------------------------------------------------------------
+- Investigate Chromecast support (optional/feasibility only, not a commitment to a cast protocol).
+- Add external-display output for iPad: when a display is connected, render the game for that
+  display, similar to MeloNX's external-screen mode.
+- Both must work when NX2Apple runs inside LiveContainer, including scene/window lifecycle,
+  AirPlay/display connection changes, rotation/aspect handling and no extra entitlement or JIT.
+- Do this after the hook relay, BatchCooking on-device validation and the deferred graphics answer.
+
+BUILD-TIME HOOK RELAY: IMPLEMENTED, OFFLINE-VERIFIED (2026-12-04)
+----------------------------------------------------------------
+- New dm/tools/hook_relay.py parses a mod's relay.tsv (DM_HOOK_RELAY), verifies module build ID,
+  contiguous slots and the original instruction, and emits a signed stub plus original trampoline.
+  Stub: adrp x16,relay page; ldr x16,[slot]; cbz x16,original; br x16; original instruction; B back.
+  x16 is the AAPCS64 scratch register; no register save or writable/executable allocation is needed.
+- patch_nso.py reserves a 16 KB RW relay page after the frame-step/cheat pages, patches sites last,
+  writes RELAY_OFF/COUNT and per-slot original-trampoline rows into fixups.tsv, and emits relay.tsv.
+  The changed.tsv protection includes every relay site. New unit tests: 4/4 pass; mod_apply 10/10 pass.
+- loader.c reads the rows and initializes {NULL, original} entries; hle_exl.c adds the HLE import
+  dm_hook_relay_register(module, slot, callback), which writes only the RW callback and returns Orig.
+  main.c allows added modules on iOS only with DM_MODS_RELAY=1; ordinary code mods still stay out.
+- mod_apply discovers relay.tsv and includes it in cache inputs; Windows driver passes DM_HOOK_RELAY,
+  build_app records DM_MODS_RELAY=1 and copies *.relay.tsv. Docs and env switch tables updated.
+- BatchCooking: all 8 HOOK_DEFINE_TRAMPOLINE bodies retained, but installs now use InstallRelay;
+  exl_main no longer calls exl::hook::Initialize. Rebuilt deploy/subsdk9 = 59,903 bytes; its ELF has
+  undefined dm_hook_relay_register. relay.tsv sits beside the mod source and in deploy/.
+- Real rewriter validation succeeded for main, sdk and subsdk9. main: 5 sites, RELAY_OFF 0x1ea0000,
+  PATCH_OFF 0x1eb0000; sdk: 3 sites, RELAY_OFF 0xc5c000, PATCH_OFF 0xc60000. Disassembly checked all
+  8 site branches, callback loads, null fallback and original trampolines; expected prologues intact.
+- Still to do: port these engine edits into the patch queue, run the relevant test suites, rebuild
+  the BOTW framework/IPA with the relay mod enabled, then install and check batch cooking on device.
+
+Queue and test update (2026-12-05):
+  patches/0098-mods-add-a-build-time-inline-hook-relay.patch is in series; tools/engine.py check
+  reports 58 patches applying cleanly to b2dbe1d4272b. Tests: hook_relay 4/4, mod_apply 11/11,
+  exl_mod 5/5, docs 7/7, Qt Mods tab 7/7, cheats pipeline 10/10 (including relay.tsv packaging).
+  test_fast_refresh_cache had 30/34 passes; the four failures are Windows/environment-sensitive
+  seed-root and command-capture/path assertions, not relay cases.
+Build notes: use NS Port Builder's venv Python (lz4 4.4.5, Capstone 5.0.7), not system Python
+  3.15 without lz4; set PYTHONIOENCODING=utf-8 to avoid the known CP1252 checkmark failure.
+  The actual patched_v1114112 main/sdk fixups now contain the 5+3 RELAY rows and subsdk9 embeds
+  the dm_hook_relay_register import. Framework build is running with
+  DM_MODS=C:\Users\Utente\Desktop\NX2Apple-mods (BatchCooking/exefs/subsdk9 + relay.tsv).
+  Also fixed the no-mods path to clear DM_MODS_ADDED / DM_HOOK_RELAY / DM_MODS_RELAY, so disabling
+  the mod cannot leak the previous build's added module or iOS relay permission.
+  gen_embed.py also accepts the relay layout for main, subsdk0, sdk and subsdk9. The first full
+  framework attempt hit the 1 h command limit at 71% of an unrelated full shader recompilation;
+  resumed with a longer limit and the shader cache intact.
+
+FRAMEWORK BUILT (2026-12-05 01:35)
+---------------------------------
+The resumed build completed: 19,592/19,592 iOS shader libraries (14,713 reused), no PC pipeline
+archive, and shell-framework/DmGame01007EF00011E000.framework. Framework binary is 60,773,696
+bytes. Verified in the framework: dm/env.txt has DM_MODS_ADDED=subsdk9 and DM_MODS_RELAY=1;
+main.relay.tsv has all 5 sites and sdk.relay.tsv all 3; dm_hook_relay_register, "hook relay page",
+__dmsubsdk9x0 and __DMsubsdk9W are present; pso/ is absent. Shell IPA repack is running.
+First IPA packed: 4,880,932,424 bytes, 190 entries. Archive-level verification found the 60,773,696-byte
+BOTW framework binary, dm_hook_relay_register, both relay tables, subsdk9 sections, and no pso entries.
+Per the user's "scrap the jit idea", the remaining non-executing jit_probe has now been removed from
+main.c (including MAP_JIT/mprotect probing and its includes). host: preload start stays. Rebuilding
+the framework once more with the full shader cache, then repacking the final no-JIT-probe IPA.
+No-JIT-probe framework rebuilt in 21 s with all 19,592 shaders reused. Verified "jit probe" and
+"dynamic-codesigning" are absent; relay import/page strings, host: preload start, both relay tables
+and DM_MODS_RELAY=1 remain. Final IPA repack is running.
+
+FINAL RELAY IPA READY FOR DEVICE TEST (2026-12-05 01:59; SUPERSEDED BY THE FIX BELOW)
+----------------------------------------------------------------------------------------
+C:\Users\Utente\AppData\Local\NS Port Builder\shell\export\NX2Apple.ipa
+4,880,932,522 bytes, 190 entries; SHA-256 73ddc2ad50261014f341462b8ec510432a61ec0feaa6dab296bb3cbeda865621.
+Archive check: BOTW framework binary 60,773,696 bytes; dm_hook_relay_register, hook relay page,
+host: preload start, main.relay.tsv (5), sdk.relay.tsv (3), DM_MODS_ADDED=subsdk9 and
+DM_MODS_RELAY=1 present; "jit probe" and "dynamic-codesigning" absent; no pso entries.
+Device: install this IPA, remove Documents/Applications (NOT Documents/Data, which holds saves)
+so the shell copies the new framework, then launch BOTW. Hold ingredients, ZL+Up, Left/Right,
+Y=max, A=cook. Expected log lines include "mods: added modules subsdk9 (build-time hook relay)",
+main/sdk "hook relay page", eight "relay: ... callback" registrations, and
+"[batch] Batch Cooking is running ... relay: notify=1 batch=1". Send Documents/log.txt after testing.
+
+FIRST DEVICE TEST: RELAY FIRES, MOD DISABLED BY EXLAUNCH MODULE INDEX (2026-12-05)
+-------------------------------------------------------------------------------
+log (4).txt: main and sdk relay pages load, subsdk9 DT_INIT runs, and exactly one registration
+appears: "relay: main slot 0 callback 0x1167924a0, original 0x1153b1930". No further relay lines,
+so the mod's nnMain callback ran up to the build-ID check and returned. The host log line
+"exl: no writable alias of subsdk0" identifies the cause: exlaunch's FindModules takes the first
+Code+RX/Code+R/CodeData+RW triple as rtld, and the host had no stand-in rtld on iOS
+(dm_exl_fake_rtld was compiled to a no-op). main therefore became Rtld and the game's subsdk0
+became Main, so GetMainModuleInfo() (the mod's Base() and build-ID rodata) pointed at subsdk0.
+The build-ID scan found nothing, the mod disabled itself, and its [batch] log lines are hidden
+because svcOutputDebugString only prints under DM_DBG.
+
+Fix: dm_exl_fake_rtld is now built on iOS too. It uses the reserved slot on macOS and, on iOS,
+mmaps a free 3-page range below the lowest module (no MAP_FIXED), verifies it is below every
+module, and marks the pages read-only: nothing executes the stand-in, and anonymous PROT_EXEC
+would need the JIT entitlement we do not use. QueryMemory already reported the span as
+Code+RX / Code+R / CodeData+RW, so exlaunch now sees rtld, main, subsdk0, sdk, subsdk9 in that
+order, and Main is the game's main. Verified offline that the plugin-detection signature
+"void exl::util::FindModules()" really is in subsdk9's rodata (image +0x176f8, between RO_OFF
+0x17000 and DATA_OFF 0x1c000), so has_exl_sig finds the module before main's nnMain runs.
+
+Diagnostic build: dm/env.txt now also carries DM_DBG=1 (DM_ENV_FILE at build time), so the mod's
+own [batch] lines and exlaunch's start-up log come through svcOutputDebugString as "[guest] ..."
+in Documents/log.txt. Remove DM_DBG for player builds.
+
+DIAGNOSTIC RELAY IPA READY (2026-12-05)
+--------------------------------------
+C:\Users\Utente\AppData\Local\NS Port Builder\shell\export\NX2Apple.ipa
+4,880,932,712 bytes, 190 entries; SHA-256 d921d5813b818b124d92e9f0a0041b5a751c2a0f1a175ae52ad8b821bbfcf567.
+Archive check: BOTW framework binary 60,773,808 bytes with the iOS stand-in rtld; dm/env.txt has
+DM_DBG=1, DM_MODS_ADDED=subsdk9 and DM_MODS_RELAY=1; main.relay.tsv (5) and sdk.relay.tsv (3)
+present; dm_hook_relay_register, hook relay page and host: preload start present; "jit probe" and
+"dynamic-codesigning" absent; no pso entries.
+
+Device: install this IPA, remove Documents/Applications (NOT Documents/Data, which holds saves)
+so the shell copies the new framework, then launch BOTW. On the next run look for
+"exl: stand-in rtld at ..." (new), then eight "relay: ..." registrations, then
+"[guest] [batch] Batch Cooking is running ... relay: notify=1 batch=1" and the
+"[guest] [batch] controls: hold ingredients, ZL+Up, ..." line. Hold ingredients, ZL+Up,
+Left/Right, Y=max, A=cook. Send Documents/log.txt after testing.

@@ -51,6 +51,7 @@ class WinCheatsPackagingTests(unittest.TestCase):
         dmres.mkdir()
 
         (patched / 'main.fixups.tsv').write_text('# BUILD_ID\t0123456789ABCDEF\n', encoding='utf-8')
+        (patched / 'main.relay.tsv').write_text('# slot\tsite\tstub\toriginal_trampoline\tname\n', encoding='utf-8')
         (patched / 'cheat_trampolines.tsv').write_text(
             '# BUILD_ID\t0123456789ABCDEF\n# SLOTS_USED\t1\n', encoding='utf-8'
         )
@@ -62,6 +63,7 @@ class WinCheatsPackagingTests(unittest.TestCase):
         build_app._copy_patched_tables(patched, dmres)
 
         self.assertTrue((dmres / 'main.fixups.tsv').is_file())
+        self.assertTrue((dmres / 'main.relay.tsv').is_file())
         self.assertTrue((dmres / 'cheat_trampolines.tsv').is_file())
         self.assertTrue((dmres / 'cheats' / '0123456789ABCDEF.txt').is_file())
         self.assertTrue((dmres / 'cheats' / '.cheats-fetch.json').is_file())

@@ -9488,9 +9488,28 @@ class PipelineArchiveOsMinTest(unittest.TestCase):
                 mock.patch.object(build_app.tc, 'setting', side_effect=setting),
             ):
                 build_app.build_pso_archive(root, work, 'GAME', game_dir, fake_gp, 'nvn',
-                                            root / 'msl', 'v1', env)
+                                            root / 'msl', 'v1', {'DM_PSO_GPUS': 'g18p', **env})
             self.assertEqual(len(calls), 1)
             return calls[0]
+
+    def test_no_archive_without_an_explicit_gpu_list(self) -> None:
+        # A Windows build compiles its pipelines on the device: the archive is multi-GB, the
+        # shell has to read every framework file whole to sign it, and the profile's pso_mtl4
+        # key must not turn the PC precompile back on by itself.
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            game_dir = root / 'game'
+            game_dir.mkdir()
+            (game_dir / 'shader_pairs.tsv').write_text('', encoding='utf-8')
+
+            def fake_gp(key, default=None):
+                return {'pso_mtl4': 'on', 'pso_gpu': 'g18p'}.get(key, default)
+
+            with mock.patch.object(build_app.subprocess, 'run') as run:
+                got = build_app.build_pso_archive(root, root / 'work', 'GAME', game_dir, fake_gp,
+                                                  'nvn', root / 'msl', 'v1', {})
+            self.assertIsNone(got)
+            run.assert_not_called()
 
     def test_default_os_min_is_the_app_deployment_not_the_sdk_version(self) -> None:
         # The Windows Metal tools can be older than the downloaded SDK: metal-tt 6.2
@@ -9507,6 +9526,27 @@ class PipelineArchiveOsMinTest(unittest.TestCase):
 
         cmd = self._command({'DM_PSO_IOS_MIN': '25.0'}, unused)
         self.assertEqual(cmd[cmd.index('--os-min') + 1], '25.0')
+
+
+class DeviceBuildsPipelinesTest(unittest.TestCase):
+    """The Windows driver leaves the offline pipeline archive out unless asked for one."""
+
+    def test_default_adds_gpu_none(self) -> None:
+        from nspb_qt.win import driver
+        with mock.patch.dict(os.environ, {'DM_PSO_GPUS': ''}):
+            self.assertEqual(driver.device_builds_pipelines(['--from-seed', '--title-id', 'X']),
+                             ['--gpu', 'none', '--from-seed', '--title-id', 'X'])
+
+    def test_explicit_gpu_option_is_kept(self) -> None:
+        from nspb_qt.win import driver
+        with mock.patch.dict(os.environ, {'DM_PSO_GPUS': ''}):
+            self.assertEqual(driver.device_builds_pipelines(['--gpu', 'g18p']), ['--gpu', 'g18p'])
+            self.assertEqual(driver.device_builds_pipelines(['--gpu=g18p']), ['--gpu=g18p'])
+
+    def test_gpu_list_in_the_environment_is_kept(self) -> None:
+        from nspb_qt.win import driver
+        with mock.patch.dict(os.environ, {'DM_PSO_GPUS': 'g18p'}):
+            self.assertEqual(driver.device_builds_pipelines(['--from-seed']), ['--from-seed'])
 
 
 if __name__ == '__main__':

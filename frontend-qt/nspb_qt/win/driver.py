@@ -821,6 +821,11 @@ def patch(mod: ModuleType, repo: Path, *, j: int | None = None) -> None:
                 env.pop('NSPB_AUTO_SDK_CUTS', None)
             mods_folder = env.get('DM_MODS') or os.environ.get('DM_MODS')
             if not mods_folder:
+                # The same process may build another configuration after a modded one. Do not
+                # leak its added module or relay into a build with mods disabled.
+                for key in ('DM_MODS_ADDED', 'DM_HOOK_RELAY', 'DM_MODS_RELAY'):
+                    env.pop(key, None)
+                    os.environ.pop(key, None)
                 return _orig_rewrite(py_, repo_, exe_dir, out, env, logs, g, provisional, *a, **kw)
             tools_dir = str(Path(repo_) / 'dm' / 'tools')
             if tools_dir not in sys.path:
@@ -837,6 +842,16 @@ def patch(mod: ModuleType, repo: Path, *, j: int | None = None) -> None:
             else:
                 env.pop('DM_MODS_ADDED', None)
                 os.environ.pop('DM_MODS_ADDED', None)
+            if plan.relay:
+                relay = os.pathsep.join(str(p) for p in plan.relay)
+                env['DM_HOOK_RELAY'] = os.environ['DM_HOOK_RELAY'] = relay
+                # The app needs only the fact that the signed relay was built, not the PC's
+                # manifest path. main.c uses this to allow the added module on iOS.
+                env['DM_MODS_RELAY'] = os.environ['DM_MODS_RELAY'] = '1'
+            else:
+                for key in ('DM_HOOK_RELAY', 'DM_MODS_RELAY'):
+                    env.pop(key, None)
+                    os.environ.pop(key, None)
             res = _orig_rewrite(py_, repo_, plan.exe_dir, out, env, logs, g, provisional, *a, **kw)
             try:
                 mod_apply.apply(plan, out, log=say,
@@ -1385,6 +1400,22 @@ def patch(mod: ModuleType, repo: Path, *, j: int | None = None) -> None:
     mod.run = run_ipa
 
 
+def device_builds_pipelines(argv: list[str]) -> list[str]:
+    """Leave the offline pipeline archive out of a Windows build unless one is asked for.
+
+    `pso_offline.py` drives `metal-tt`, a Mac tool with a best-effort Windows port, and its
+    output is a multi-GB file inside the game framework: the shell reads every framework file
+    whole to sign it, and the iOS host maps an archive in the app's container into memory
+    whole. The device compiles the same bases in its prepare step (`DM_PSO_PREBUILD`), which is
+    what a plain install does. `--gpu g18p` (or `DM_PSO_GPUS`) asks for an archive again.
+    """
+    if any(a == '--gpu' or a.startswith('--gpu=') for a in argv):
+        return argv
+    if (os.environ.get('DM_PSO_GPUS') or '').strip():
+        return argv
+    return ['--gpu', 'none', *argv]
+
+
 def main(argv: list[str] | None = None) -> int:
     """Entry point: check the CLI, build the environment, patch, and run upstream."""
     argv = list(sys.argv[1:] if argv is None else argv)
@@ -1420,7 +1451,7 @@ def main(argv: list[str] | None = None) -> int:
         mod = load_upstream(repo)
         patch(mod, repo)
         sys.argv[0] = str(repo / 'scripts' / 'build_ipa_from_nsp.py')
-        return mod.cli(argv)
+        return mod.cli(device_builds_pipelines(argv))
     finally:
         if owned_spool:
             ag.safe_rmtree(owned_spool, ignore_errors=True)
