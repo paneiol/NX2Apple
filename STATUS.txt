@@ -1136,3 +1136,49 @@ exlaunch finds, so it is rtld and main is Main: no stand-in rtld needed", "Patch
 build-time hook relay", eight "relay: ..." registrations, "[guest] [batch] Batch Cooking is
 running on BotW 1.9.0 (relay: notify=1 batch=1)" and the controls line. Hold ingredients, ZL+Up,
 Left/Right, Y=max, A=cook. Send Documents/log.txt after testing.
+THIRD DEVICE TEST: MOD RUNS, ZL+UP STILL OPENS THE RUNE WHEEL (2026-12-05 11:05)
+--------------------------------------------------------------------------------
+log.txt: no crash. exl: subsdk9 is rtld and main is Main (no stand-in), "Patcher not needed:
+build-time hook relay", all eight relay registrations, "[guest] [batch] Batch Cooking is running
+on BotW 1.9.0 (relay: notify=1 batch=1)". At a cooking pot with ingredients on it the user pressed
+ZL + D-pad Up and the game's own Rune wheel opened: the D-pad Up press reached the game untouched,
+so the mod never engaged. Its trigger needed g_HasGrabbed, which only Tick (from the
+PlayerInfo_GetPlayerPos relay) refreshed; the cooking screen pauses the world, so that tick is not
+reliable there, and ZL+Up fell through to vanilla input.
+
+Mod changes (still EXL_NO_PATCHER, now also BATCH_DEBUG):
+- FilterButtons reads the recipe directly on ZL+Up instead of requiring the ticked flag; the
+  D-pad Up bit is only swallowed when a menu really opens.
+- ApplyInput now also ticks the mod (once per frame, guarded by the existing g_InTick flag), so
+  the grabbed state and notify::Tick run while the cooking screen is up.
+- BATCH_DEBUG diagnostics: one line per controller style when its sdk relay is first called,
+  input lines on ZL/Up edges and while the selector is open, a state line whenever the manager or
+  the grabbed count changes, and a 10-second alive line with the tick and hook counters. These
+  settle whether the sdk input relays fire, whether the PauseMenuDataMgr singleton resolves, and
+  whether ReadRecipe validates the grabbed items.
+
+Offline verification against the 1.9.0 main NSO (Capstone, .mgr-probe.py): removeGrabbedItems at
+main+0xd94374 uses x22 = manager+0x44488 and reads the item pointers at x22+0x18 = manager+0x444a0
+with stride 0x10, and the list at manager+0x68, exactly the mod's PauseMenuDataMgr_GrabbedItems,
+GrabbedItemInfo_Size and PauseMenuDataMgr_ItemList. The 420-item array at manager+0x98 ends at
+0x441f8, just below the grabbed slots. The singleton GOT slot at main+0x1d67af0 is real: seven
+call sites (main+0x646534, +0x64b98c, +0x6f51c4, +0x73249c, +0x7666dc, +0x766808, +0x7668a8,
++0x766ae8, +0x766cd0) load it with adrp/ldr and then dereference it once more, the same
+double dereference Manager() performs. No engine change this round; only the mod and its embedded
+copy changed.
+
+DIAGNOSTIC SELECTOR IPA READY, BOTW ONLY (2026-12-05)
+---------------------------------------------------
+C:\Users\Utente\AppData\Local\NS Port Builder\shell\export\NX2Apple.ipa
+49,663,359 bytes, 108 entries; SHA-256 71d056db6a4a8c8645f4982914546e0909685b9dedfb17cd254211666e3dde65.
+Framework binary 60,773,840 bytes, still the only framework; env.txt unchanged (DM_DBG=1,
+DM_MODS_ADDED=subsdk9, DM_MODS_RELAY=1); new mod strings "input hook %s is being called",
+"state manager slot=", "alive ticks=" present; the old patcher abort string absent.
+mod deploy/subsdk9 = 58,219 bytes.
+
+Device: install, delete Documents/Applications (keep Documents/Data), launch BOTW, go to a pot,
+hold 1-5 ingredients, press ZL+Up, then Left/Right, Y=max and A=cook. Send Documents/log.txt:
+look for "[batch] input hook fullkey is being called" (or handheld/joydual), the
+"[batch] state manager slot=..." line when the cooking screen opens, "[batch] input fullkey ..."
+on ZL+Up, and the periodic "[batch] alive ticks=..." line. They show whether the sdk hooks fire
+and whether the grabbed ingredients are read; that decides the next change.
