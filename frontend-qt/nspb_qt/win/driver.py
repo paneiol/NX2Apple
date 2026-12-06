@@ -593,7 +593,8 @@ def patch(mod: ModuleType, repo: Path, *, j: int | None = None) -> None:
         with tempfile.TemporaryDirectory(prefix='nx_extract_') as td, \
                 tempfile.TemporaryDirectory(prefix='nx_extract_art_') as art:
             mod.run([dotnet, 'build', proj, '-c', 'Release',
-                     '-p:PublishAot=false', *tc.csc_tool_args(), '--artifacts-path', art,
+                     '-p:PublishAot=false', '-p:UseSharedCompilation=false', '-nodeReuse:false',
+                     *tc.csc_tool_args(), '--artifacts-path', art,
                      '-o', td, '-v', 'quiet', '-nologo'],
                     Path(logs) / 'nx_extract_build.log', env=env)
             exe = Path(td) / 'nx_extract.exe'
@@ -633,6 +634,7 @@ def patch(mod: ModuleType, repo: Path, *, j: int | None = None) -> None:
         with tempfile.TemporaryDirectory(prefix='nx_extract_') as td, \
                 tempfile.TemporaryDirectory(prefix='nx_extract_art_') as art:
             mod.run([dotnet, 'build', proj, '-c', 'Release', '-p:PublishAot=false',
+                     '-p:UseSharedCompilation=false', '-nodeReuse:false',
                      *tc.csc_tool_args(), '--artifacts-path', art, '-o', td, '-v', 'quiet',
                      '-nologo'],
                     log, env=env if env is not None else os.environ)

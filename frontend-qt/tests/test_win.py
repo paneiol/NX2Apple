@@ -2712,6 +2712,10 @@ class WindowsBuildFixesTest(unittest.TestCase):
                 self.assertTrue(first.is_file())
                 self.assertEqual(len(seen_cmds), 1, 'second call must reuse the cached binary')
                 self.assertIn('-p:PublishAot=false', seen_cmds[0])
+                # MSBuild's compiler server outlives the build; the driver would stop the
+                # group and report "a background process still ran" on the next tool build.
+                self.assertIn('-p:UseSharedCompilation=false', seen_cmds[0])
+                self.assertIn('-nodeReuse:false', seen_cmds[0])
                 self.assertIn('--artifacts-path', seen_cmds[0])
 
                 # A stale/mismatched binary must be rejected by --source-sha verification.

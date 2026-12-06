@@ -23,16 +23,19 @@ def title_id(value: str) -> str:
 def game_mods_dir(root: str | os.PathLike, game: str) -> Path | None:
     """The folder the engine reads for this game, as mod_apply.resolve_root() resolves it.
 
-    <root>/<title ID> (or an Atmosphère <root>/contents/<title ID>) when that folder exists,
-    else the picked folder itself, so choosing a mod directly needs no title-ID subfolder.
-    A root that has title-ID folders is per-game: another title gets None, not the root's files.
+    <root>/<title ID>, <root>/contents/<title ID> or <root>/atmosphere/contents/<title ID> when that
+    folder exists, else the picked folder itself, so choosing a mod directly needs no title-ID
+    subfolder. A root that has title-ID folders is per-game: another title gets None, not the root's
+    files.
     """
     tid = title_id(game)
     base = Path(root).expanduser()
-    for candidate in (base / tid, base / 'contents' / tid):
+    levels = (base, base / 'contents', base / 'atmosphere' / 'contents')
+    for parent in levels:
+        candidate = parent / tid
         if candidate.is_dir():
             return candidate
-    for parent in (base, base / 'contents'):
+    for parent in levels:
         try:
             if any(d.is_dir() and TITLE_ID.fullmatch(d.name) for d in parent.iterdir()):
                 return None

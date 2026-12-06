@@ -1279,3 +1279,51 @@ the checkout. Tests: test_mod_apply 12/12, test_hook_relay 4/4, frontend-qt test
 PySide6 test skipped). tools/engine.py check: 58 patches apply cleanly. No new IPA was needed;
 the BOTW build is unchanged. The cancelled TOTK build can be restarted: an empty mod plan clears
 DM_MODS_ADDED and uses the original ExeFS, so the leftover staged/patched subsdk9 is not embedded.
+
+TOTK STILL EMBEDDED BOTW'S subsdk9: THE GUI'S MODS PATH IS A RELEASE ROOT (2026-12-06 10:10)
+-------------------------------------------------------------------------------------------
+The 06/12 07:55 TOTK framework still had DM_MODS_ADDED=subsdk9 and modules main, subsdk0, sdk,
+subsdk9. The GUI's saved modsPath is C:\Users\Utente\Downloads\BatchCooking-Switch-1.9.0, which
+is a downloaded release, not a mods folder: its layout is
+atmosphere/contents/01007EF00011E000/exefs/subsdk9. The first guard only scanned <root> and
+<root>/contents for 16-hex folders, so TOTK fell through to the root and the release's files were
+treated as a directly picked mod. The directory itself names BOTW, so the fix is to make the
+title-ID level count wherever Atmosphère keeps it.
+
+Fix: mod_apply._title_levels() accepts <root>, <root>/contents and <root>/atmosphere/contents.
+resolve_root() looks for <level>/<title ID> in all three and, when none matches, returns None if
+any level holds a title-ID folder. A mod's _content_root() returns None when its contents/ names
+title IDs and none is this game's, so a package for another title is skipped and logged instead
+of being layered over this one. frontend-qt/nspb_qt/mods.py mirrors the same three levels for
+game_mods_dir()/has_mod_files(). Verified against the real release folder: BOTW resolves to
+BatchCooking-Switch-1.9.0\atmosphere\contents\01007EF00011E000, TOTK resolves to None, and
+discover() finds no mod for TOTK. Tests: test_mod_apply 13/13 (new Atmosphère-root case),
+test_hook_relay 4/4, frontend test_mods 9/9 (one PySide6 test skipped). The same copies were
+installed in the GUI/shim and the bundled engine.
+
+Two build-tool findings while reproducing this: (1) dotnet build of nx_extract left MSBuild's
+compiler server running, so the Windows driver stopped the group and failed with "a background
+process still ran"; driver.py now passes -p:UseSharedCompilation=false -nodeReuse:false to that
+one-shot build. (2) A CLI build with the checkout engine invalidated the TOTK iOS shader key
+(169 MB cache DB, 0 cached of 28,669) because the shader key hashes dm/gfx/tools + dm/ios/tools;
+rebuilding with the bundled engine the GUI uses restores from that cache instead of recompiling.
+The stale TOTK Gen/embed.S, obj_fw/embed-*.o, patched_v720896/subsdk9.* and
+extract/v720896/ExeFS_mods were removed so the framework relinks from the clean rewrite.
+
+REBUILD AND "JUST THE IPA" (2026-12-06 11:25)
+----------------------------------------------
+The TOTK rebuild with the bundled engine reuses extract (304,248 files, 15.9 GB), rewrite
+(main, subsdk0, sdk - no subsdk9) and the shader split (28,669 shaders). The iOS shader stage now
+reports cached 28,669 / misses 0 against shader/cache/cas-e885e184f677.db, so it materialises the
+existing output instead of recompiling every shader; the earlier checkout-engine run had 0
+cached. Regenerated patches/0098 (64,657 bytes), and `python tools/engine.py check` reports
+"patch queue: ok. 58 patches apply cleanly to upstream b2dbe1d4272b". The test_win DotnetTest
+gained the UseSharedCompilation/nodeReuse assertion (14/14 pass).
+
+The user asked to "not compile the whole game again but just the ipa": that already exists in
+the GUI as the "Export IPA (N)" button in step 1 (l10n key shell.exportBuilt/
+shell.exportBuiltNote: "Makes the IPA again from the games already built. No game is built
+again."; model.repack_built_shell_ipa -> shell_export.repack_built_shell). It re-signs and
+repacks shell/export/NX2Apple.ipa from the frameworks already in shell/frameworks in well under a
+minute. It cannot fix a framework that was built wrong, which is why this TOTK framework needs
+one relink; after that, any shell/app-only change is Export IPA only.

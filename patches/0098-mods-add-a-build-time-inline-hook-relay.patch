@@ -415,7 +415,7 @@ index 0000000..98c4d11
 +        rows.append((site.slot, site.offset, stub, orig, site.name))
 +    return rows
 diff --git a/dm/tools/mod_apply.py b/dm/tools/mod_apply.py
-index 1d5154d..40a0421 100644
+index 1d5154d..1ef48c3 100644
 --- a/dm/tools/mod_apply.py
 +++ b/dm/tools/mod_apply.py
 @@ -70,6 +70,7 @@ class Mod:
@@ -447,7 +447,7 @@ index 1d5154d..40a0421 100644
          return out
  
      def romfs_dirs(self):
-@@ -105,15 +108,27 @@ class Plan:
+@@ -105,20 +108,42 @@ class Plan:
  
  # --------------------------------------------------------------------------------------------- discovery
  
@@ -455,19 +455,28 @@ index 1d5154d..40a0421 100644
 +    return path.is_dir() and len(path.name) == 16 and all(c in HEX for c in path.name)
 +
 +
++def _title_levels(root):
++    """Where a mods root may keep its <title ID> level: directly, under contents/, or under
++    atmosphere/contents/ (a downloaded Atmosphère package keeps its atmosphere/ wrapper)."""
++    return (root, root / 'contents', root / 'atmosphere' / 'contents')
++
++
  def resolve_root(folder, title_id):
      """The folder that holds one subfolder per mod: <folder>/<title ID>, <folder>/contents/<title ID>,
 -    or folder itself when it already is the game's mods folder."""
-+    or folder itself when it already is the game's mods folder. A root that has title-ID folders is
-+    per-game: when it has none for title_id, return None rather than treating another game's folder
-+    (or its files) as a mod of this one. A mod picked directly still needs no title-ID level."""
++    <folder>/atmosphere/contents/<title ID>, or folder itself when it already is the game's mods folder.
++    A root that has title-ID folders is per-game: when it has none for title_id, return None rather than
++    treating another game's folder (or its files) as a mod of this one. A mod picked directly still
++    needs no title-ID level."""
      root = Path(folder)
      if not root.is_dir():
          return None
-     for cand in (root / title_id, root / 'contents' / title_id):
+-    for cand in (root / title_id, root / 'contents' / title_id):
++    for parent in _title_levels(root):
++        cand = parent / title_id
          if cand.is_dir():
              return cand
-+    for parent in (root, root / 'contents'):
++    for parent in _title_levels(root):
 +        try:
 +            if any(_is_title_dir(d) for d in parent.iterdir()):
 +                return None
@@ -476,7 +485,24 @@ index 1d5154d..40a0421 100644
      return root
  
  
-@@ -156,6 +171,8 @@ def _romfs_root(content):
+ def _content_root(mod, title_id):
+-    """A mod's contents/<title ID>/ level when it has one (an Atmosphère package), else the mod"""
++    """A mod's contents/<title ID>/ level when it has one (an Atmosphère package), else the mod.
++    None when the contents/ level names other title IDs and none is this game's: the mod is for
++    another game, not a generic overlay for whichever game is being built."""
+     if title_id:
+         c = mod / 'contents' / title_id
+         if c.is_dir():
+@@ -126,6 +151,8 @@ def _content_root(mod, title_id):
+     c = mod / 'contents'
+     if c.is_dir():
+         subs = [d for d in sorted(c.iterdir()) if d.is_dir()]
++        if any(_is_title_dir(d) for d in subs):
++            return None
+         if len(subs) == 1:
+             return subs[0]
+     return mod
+@@ -156,6 +183,8 @@ def _romfs_root(content):
      for e in content.iterdir():
          if e.name in skip or e.name.startswith('.'):
              continue
@@ -485,7 +511,26 @@ index 1d5154d..40a0421 100644
          if e.is_file() and e.suffix.lower() in ('.txt', '.md', '.json', '.toml', '.ini'):
              continue
          return content
-@@ -323,6 +340,10 @@ def discover(root, title_id, modules, builds, log=print):
+@@ -168,6 +197,8 @@ def romfs_mods(root, title_id, log=print):
+     out = []
+     for mod_dir in _mod_dirs(root):
+         content = _content_root(mod_dir, title_id)
++        if content is None:
++            continue
+         r = _romfs_root(content)
+         if r is not None:
+             out.append((mod_dir.name, r, r == content))
+@@ -301,6 +332,9 @@ def discover(root, title_id, modules, builds, log=print):
+     mods = []
+     for mod_dir in _mod_dirs(root):
+         content = _content_root(mod_dir, title_id)
++        if content is None:
++            log(f'mods: {mod_dir.name}: its contents/ names another title ID; skipped')
++            continue
+         m = Mod(mod_dir.name, mod_dir, content, _romfs_root(content))
+         for p in _candidate_files(content):
+             suffix = p.suffix.lower()
+@@ -323,6 +357,10 @@ def discover(root, title_id, modules, builds, log=print):
                  if bid and not builds[module].startswith(bid):
                      raise ModError(f'{p}: built for {bid.hex()}, but {module} is {builds[module][:len(bid)].hex()}')
                  m.patches.append(Patch(m.name, p, 'pchtxt', module, recs, bid))
@@ -496,7 +541,7 @@ index 1d5154d..40a0421 100644
              elif suffix == '.nso' or (suffix == '' and _is_nso(p)):
                  module = p.stem if suffix == '.nso' else name
                  # A full NSO may add a module the base game does not have (an exlaunch plugin),
-@@ -332,10 +353,10 @@ def discover(root, title_id, modules, builds, log=print):
+@@ -332,10 +370,10 @@ def discover(root, title_id, modules, builds, log=print):
                  if len(module) > 10:
                      raise ModError(f'{p}: module name {module!r} is too long for the embedded image sections (at most 10 characters)')
                  m.replacements[module] = p
@@ -509,7 +554,7 @@ index 1d5154d..40a0421 100644
      return mods
  
  
-@@ -384,6 +405,8 @@ def prepare(exe_dir, mods_folder, title_id, modules, log=print):
+@@ -384,6 +422,8 @@ def prepare(exe_dir, mods_folder, title_id, modules, log=print):
      mods = discover(root, title_id, modules, builds, log)
      plan = Plan(root, title_id, mods, list(modules), builds, exe_dir, exe_dir)
      for m in mods:
@@ -518,7 +563,7 @@ index 1d5154d..40a0421 100644
          for module, src in sorted(m.replacements.items()):
              want = builds.get(module)
              got = nso.load(src.read_bytes(), str(src)).build_id
-@@ -416,6 +439,8 @@ def prepare(exe_dir, mods_folder, title_id, modules, log=print):
+@@ -416,6 +456,8 @@ def prepare(exe_dir, mods_folder, title_id, modules, log=print):
              parts.append('replaces ' + ', '.join(sorted(m.replacements)))
          if m.patches:
              parts.append('patches ' + ', '.join(sorted({p.module for p in m.patches})))
@@ -527,7 +572,7 @@ index 1d5154d..40a0421 100644
          log(f'mods: {m.name}: ' + '; '.join(parts))
      return plan
  
-@@ -554,7 +579,8 @@ def mod_files(mods_folder, title_id, exe_dir, modules, log=lambda *a: None):
+@@ -554,7 +596,8 @@ def mod_files(mods_folder, title_id, exe_dir, modules, log=lambda *a: None):
              return []
          builds = {m: nso.load((exe_dir / m).read_bytes(), m).build_id for m in modules}
          mods = discover(root, title_id, modules, builds, log)
@@ -732,10 +777,10 @@ index 0000000..32b879c
 +if __name__ == '__main__':
 +    unittest.main()
 diff --git a/dm/tools/tests/test_mod_apply.py b/dm/tools/tests/test_mod_apply.py
-index bba7371..eb300be 100644
+index bba7371..9503600 100644
 --- a/dm/tools/tests/test_mod_apply.py
 +++ b/dm/tools/tests/test_mod_apply.py
-@@ -74,6 +74,20 @@ class Discovery(unittest.TestCase):
+@@ -74,6 +74,39 @@ class Discovery(unittest.TestCase):
              self.assertEqual(len(by['d'].patches), 1)
              self.assertEqual(by['e'].replacements['main'], root / 'e' / 'exefs' / 'main')
  
@@ -753,10 +798,29 @@ index bba7371..eb300be 100644
 +            (other / 'contents' / '0100ABCD0100ABCD').mkdir(parents=True)
 +            self.assertIsNone(mod_apply.resolve_root(other, '0100F2C0115B6000'))
 +
++    def test_an_atmosphere_release_root_is_scoped_to_its_title(self):
++        # A downloaded Atmosphère package keeps its atmosphere/ wrapper: <root>/atmosphere/contents/<title>.
++        with tempfile.TemporaryDirectory() as d:
++            root = Path(d, 'BatchCooking-Switch-1.9.0')
++            tid = '0100ABCD0100ABCD'
++            rel = root / 'atmosphere' / 'contents' / tid
++            (rel / 'exefs').mkdir(parents=True)
++            (rel / 'exefs' / 'subsdk9').write_bytes(b'NSO0')
++            self.assertEqual(mod_apply.resolve_root(root, tid), rel)
++            self.assertIsNone(mod_apply.resolve_root(root, '0100F2C0115B6000'))
++            # A folder picked one level in (the package's atmosphere/) still names the other title.
++            notes = []
++            mods = mod_apply.discover(root / 'atmosphere', '0100F2C0115B6000', ['main'],
++                                      {'main': BID}, log=notes.append)
++            self.assertEqual(mods, [])
++            self.assertTrue(any('another title ID' in n for n in notes))
++            mods = mod_apply.discover(root / 'atmosphere', tid, ['main'], {'main': BID}, log=lambda *a: None)
++            self.assertEqual([m.replacements for m in mods], [{'subsdk9': rel / 'exefs' / 'subsdk9'}])
++
      def test_only_the_pchtxt_of_this_games_version_applies(self):
          # A downloaded mod ships one pchtxt per game version, all in the same exefs/ folder.
          with tempfile.TemporaryDirectory() as d:
-@@ -101,6 +115,17 @@ class Discovery(unittest.TestCase):
+@@ -101,6 +134,17 @@ class Discovery(unittest.TestCase):
              with self.assertRaises(mod_apply.ModError):
                  mod_apply.discover(root, '0100ABCD', ['main'], {'main': BID}, log=lambda *a: None)
  
@@ -774,7 +838,7 @@ index bba7371..eb300be 100644
      def test_flat_mod_is_its_own_romfs(self):
          with tempfile.TemporaryDirectory() as d:
              root = Path(d, 'mods')
-@@ -166,8 +191,11 @@ class Staging(unittest.TestCase):
+@@ -166,8 +210,11 @@ class Staging(unittest.TestCase):
              mods.mkdir(parents=True)
              added = fake_nso(bytes.fromhex('55EA2D8EB3CFA775' + '00' * 24))
              (mods / 'subsdk9').write_bytes(added)
@@ -787,7 +851,7 @@ index bba7371..eb300be 100644
              self.assertEqual(plan.modules, ['main'])
  
 diff --git a/docs/frontends.md b/docs/frontends.md
-index faadf35..d881bf1 100644
+index faadf35..4f93e0f 100644
 --- a/docs/frontends.md
 +++ b/docs/frontends.md
 @@ -167,10 +167,10 @@ Cheats are files, not settings: the host (`dm/host/hle_cheats.c`) reads Atmosph
@@ -795,7 +859,7 @@ index faadf35..d881bf1 100644
  
  - **The folder.** `DM_MODS_DIR=<dir>[:<dir>…]` lists the mods folders, in order. The iOS app sets it to `Documents/mods/<title ID>` and, when the build carries mods, `<App>/mods/<title ID>` after it; a `Documents/env.txt` or launch environment's own `DM_MODS_DIR` wins. The Mac launcher does not set it.
 -- **The layout.** Each subfolder of a mods folder is one mod. Its `romfs/` is the overlay root when it has one; otherwise the mod folder itself is (files directly under it). A mods folder that is itself one mod (it has `romfs/`) is taken as one. This accepts Atmosphère's `contents/<title ID>/<mod>/romfs/…`, Ryujinx/yuzu's `mods/contents/<title ID>/…`, and a plain `romfs/` + `exefs/` folder, once the `<title ID>` level has been picked as the mods folder.
-+- **The layout.** Each subfolder of a mods folder is one mod. Its `romfs/` is the overlay root when it has one; otherwise the mod folder itself is (files directly under it). A mods folder that is itself one mod (it has `romfs/`) is taken as one. This accepts Atmosphère's `contents/<title ID>/<mod>/romfs/…`, Ryujinx/yuzu's `mods/contents/<title ID>/…`, and a plain `romfs/` + `exefs/` folder, once the `<title ID>` level has been picked as the mods folder. A root with 16-hex title-ID folders is per-game: the build reads only the current title's folder, and another title gets no mods rather than falling back to the root (a mod picked directly, with no title-ID folders, still applies to the game being built).
++- **The layout.** Each subfolder of a mods folder is one mod. Its `romfs/` is the overlay root when it has one; otherwise the mod folder itself is (files directly under it). A mods folder that is itself one mod (it has `romfs/`) is taken as one. This accepts Atmosphère's `contents/<title ID>/<mod>/romfs/…` and a downloaded package's `atmosphere/contents/<title ID>/…`, Ryujinx/yuzu's `mods/contents/<title ID>/…`, and a plain `romfs/` + `exefs/` folder, once the `<title ID>` level has been picked as the mods folder. A root whose `<title ID>` level is below `contents/` or `atmosphere/contents/` is per-game even when the title folder is not directly under the root: the build reads only the current title's folder, and another title gets no mods rather than falling back to the root (a mod picked directly, with no title-ID level anywhere, still applies to the game being built). A mod whose `contents/<title ID>/` names only other titles is skipped and logged, not layered over the game being built.
  - **Order.** Mods sort by folder name. The explicit `DM_ROMFS_OVERLAY` roots come first, then each mods folder in `DM_MODS_DIR` order and each mod in name order; the first root that has a path wins, and the base RomFS answers where none has it. Two mods that change the same file therefore have a defined winner (the first by name), not an error.
  - **What the overlay covers.** Loose files and files inside an unpacked RomFS only. A mod that replaces a file inside a packed archive (a `.pak`, a `.bundle`) needs that archive rebuilt; the overlay cannot see into it. The overlay applies to the `rom` mount, not to a DLC mount.
 -- **Code mods.** The Windows front end applies them before the rewrite (`dm/tools/mod_apply.py`, the mods row's folder, `DM_MODS`): a replaced `<module>` (a full NSO) is staged for `patch_nso.py`, and `.ips` / `.pchtxt` patches are applied to the rewritten `<module>.patched.bin`; a build ID mismatch is refused, and a patch that touches a registered cut or a rewrite site is refused too, since it would undo a platform fix (`DM_MODS_ALLOW_CONFLICTS=1` applies it anyway and logs it). The build then runs the rewrite, `gen_embed.py`, the link and the IPA pack again, and the player reinstalls over the same bundle ID, which keeps saves and `Documents`. Extraction and shaders stay cached unless the mod changes them. A RomFS part of the same mod is copied into `<App>/mods/<title ID>/<mod>/` so it ships with the IPA, and `Documents/mods/<title ID>/` still wins at run time. A mod removed from the folder is undone on the next build: the pristine rewrite kept beside the patched module is restored.

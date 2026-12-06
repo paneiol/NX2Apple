@@ -58,6 +58,18 @@ class Folders(unittest.TestCase):
             self.assertTrue(mods.has_mod_files(d, TID))
             self.assertFalse(mods.has_mod_files(d, other))
 
+    def test_an_atmosphere_package_root_is_scoped_to_its_title(self):
+        # A downloaded package keeps atmosphere/contents/<title>/: only that title reads it.
+        with tempfile.TemporaryDirectory() as d:
+            other = '0100F2C0115B6000'
+            content = Path(d) / 'atmosphere' / 'contents' / TID
+            (content / 'exefs').mkdir(parents=True)
+            (content / 'exefs' / 'subsdk9').write_bytes(b'NSO0')
+            self.assertEqual(mods.game_mods_dir(d, TID), content)
+            self.assertIsNone(mods.game_mods_dir(d, other))
+            self.assertTrue(mods.has_mod_files(d, TID))
+            self.assertFalse(mods.has_mod_files(d, other))
+
     def test_an_empty_or_missing_folder_has_no_mods(self):
         with tempfile.TemporaryDirectory() as d:
             self.assertFalse(mods.has_mod_files(d, TID))
