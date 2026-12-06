@@ -1407,3 +1407,23 @@ session temp was excluded and 11 locked entries were skipped. BOTW's shader/cach
 deliberately kept, as were both games' extract/, shader/ios/ images and keys, patched_*, profile,
 tools and shell-framework. C: free space went from 41.2 GB before the pass to 52.9 GB after
 (41.2 -> 42.7 after the BOTW intermediates, then +15.8 GB for the image and +10.1 GB for Temp).
+
+PACKAGES DELETED ON REQUEST; EXTRACTS ARE NOW THE ONLY GAME COPIES (2026-12-06 12:55)
+-----------------------------------------------------------------------------------
+The user then asked to delete BOTW's NSP and its shader cache, and clarified that they meant
+TOTK's NSPs while keeping the extracted game. BOTW's base NSP was already gone (a search of
+Downloads for *01007EF00011E000*.nsp finds nothing); its only remaining package was the 1.9.0
+update NSP, so that was removed too (0.92 GB), along with BOTW's shader/cache (2.15 GB, 3.1 GB
+for that step). TOTK's base NSP (15.97 GB) and update NSP (0.49 GB, the whole
+[0100F2C0115B6800][v720896][1.4.3] folder) were then deleted (16.5 GB). BOTW's DLC Pack NSPs
+(1.30 GB) were left alone. Free space: 52.9 -> 67.7 -> 84.2 GB.
+
+Both games now exist only as build folders, which is a supported input (the driver logs "an
+existing build folder: <title>, 1 extracted version(s)" and needs no prod.keys): keep
+extract/v*/ExeFS and RomFS.img, and never run a work-dir clean that removes extracted data.
+Repacking the iPad image uses the same RomFS.img. Consequence for the GUI: a game entry keyed on
+a deleted .nsp reports missing inputs, so TOTK has to be built from the CLI with the build folder
+as the positional argument, as the cache test already did. "Export IPA" still works from the
+shell frameworks. BOTW's extract is v1114112 and TOTK's is v720896; the shader images and keys,
+patched_* outputs, profiles and tools are all still in place, so a rebuild is a relink, not a
+recompile.
