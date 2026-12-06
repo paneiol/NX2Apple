@@ -1327,3 +1327,34 @@ again."; model.repack_built_shell_ipa -> shell_export.repack_built_shell). It re
 repacks shell/export/NX2Apple.ipa from the frameworks already in shell/frameworks in well under a
 minute. It cannot fix a framework that was built wrong, which is why this TOTK framework needs
 one relink; after that, any shell/app-only change is Export IPA only.
+
+TOTK REBUILT AND CONFIRMED WORKING ON IOS (2026-12-06 12:19)
+-----------------------------------------------------------
+The relink finished at 12:03 with the bundled engine: extract, rewrite (main, subsdk0, sdk) and
+the shader split were reused, and the iOS shader stage reported 28,669 of 28,669 from the cache
+(39:08 of Windows materialisation, no per-shader recompile; it pruned 11,182 old cache entries,
+103.7 MB). The new framework is DmGame0100F2C0115B6000.framework, executable 94,953,664 bytes
+(the bad one was 95,234,384), game.manifest.json modules [main, subsdk0, sdk], no dm/env.txt,
+and no BatchCooking/BOTW~1/DM_MODS_ADDED=subsdk9 strings; Gen/embed.S matches.
+
+The shell IPA was then mirrored and repacked (shell_export.export_shell, NSPB_SHELL_TEMPLATE
+pointed at the bundled _internal/shell_template because shell/template was absent):
+shell/export/NX2Apple.ipa, 88,447,820 bytes, 137 entries, SHA-256
+E79A1BED765EE416A22728709BA098BB88C2BE2C9F1661F8A6BAEB1FB97095B8. Inside it BOTW is unchanged
+(modules main, subsdk0, sdk, subsdk9; env DM_MODS_ADDED=subsdk9 + DM_MODS_RELAY=1; 60,773,840
+bytes) and TOTK is main, subsdk0, sdk with no env.txt. The user installed it and confirmed:
+"yes it now works".
+
+Only the IPA had to change on the device: the packed game image was never rebuilt, and
+games/.../The Legend of Zelda Tears of the Kingdom.img.id and extract/v720896/RomFS.img.id are
+byte-identical (title 0100f2c0115b6000, v720896, bytes 17046402254, sha256 b40894a7d578ada9...),
+so the 18.9 GB image already on the iPad stays as it is.
+
+Cleanup of the TOTK build folder (the user asked to delete what a next build does not need):
+staging/ (a hardlink mirror of the two NSPs that the GUI recreates; both NSPs still live in their
+own folders) and logs/rewrite_subsdk9.log (from the 05/12 build that embedded BOTW's module) were
+removed. Kept because a next build reuses them: extract/v720896 (15.9 GB, also the RomFS source),
+shader/ios + shader/pkg (3.0 GB, stage 4 is skipped), patched_v720896 + key, profile, tools. The
+optional leftovers were offered but not deleted, since the user still had to copy the .img:
+shader/cache (4.7 GB; only speeds up a rebuild after an engine update) and ipa/build/ios/win/
+{Gen,obj_fw,Payload} (111 MB; regenerated, about a minute of relinking).
