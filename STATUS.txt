@@ -1460,3 +1460,29 @@ UIScreenDidConnectNotification reference. BOTW is being rebuilt with DM_MODS sti
 the BatchCooking release so its relay mod stays. Still to do: repack the shell IPA with both
 frameworks and have the user test a cabled/AirPlay display inside LiveContainer. Chromecast
 remains out of scope (it is a Google Cast stream, not an iOS external screen).
+
+BOTH FRAMEWORKS NOW HAVE IT; BOTW'S MOD ROOT MATTERS (2026-12-06 20:05)
+----------------------------------------------------------------------
+BOTW needed a full iOS shader rebuild: its key was written on 05/12, before the mods work touched
+dm/ios/tools/gen_embed.py, so the fingerprint no longer matched and its cache had been deleted.
+The first attempt was killed by a 60-minute command timeout at 57%; the rerun reused the cache it
+had written (12,005 of 19,592 from the cache) and finished the rest, so the key now matches the
+current engine and BOTW's next builds are reuse-only again (verified: iOS shaders 0:02).
+
+A mistake caught before shipping: rebuilding BOTW with DM_MODS=BatchCooking-Switch-1.9.0 (the
+downloaded release) produced a framework whose env was only DM_MODS_ADDED=subsdk9, with no
+DM_MODS_RELAY and no relay tables - the release's subsdk9 is 70,962 bytes of plain upstream
+BatchCooking, which is exactly the build that cannot work on iOS. The working mod is the staged
+one at C:\Users\Utente\Desktop\NX2Apple-mods\01007EF00011E000\BatchCooking (exefs/subsdk9 57,344
+bytes plus relay.tsv). Rebuilt with DM_MODS=C:\Users\Utente\Desktop\NX2Apple-mods: the log shows
+"mods: BatchCooking: replaces subsdk9; hook relay ...\relay.tsv", env is DM_MODS_ADDED=subsdk9 +
+DM_MODS_RELAY=1, and dm/main.relay.tsv has the six sites ending in Controller_UpdateNpadStates
+(0xeb189c). The Desktop mod is the clean player build, so the old diagnostic strings are absent
+by design. The user should point the GUI's Mods folder at Desktop\NX2Apple-mods, not at the
+release folder, or the next GUI build of BOTW loses the relay again.
+
+shell/export/NX2Apple.ipa is repacked with both: 88,450,073 bytes, 137 entries, SHA-256
+0268EA408AA475D53BA4287E86A469D45FE73D8652D122777B42943A347637C8. BOTW: main, subsdk0, sdk,
+subsdk9, 60,774,272 bytes, env DM_MODS_ADDED=subsdk9 + DM_MODS_RELAY=1. TOTK: main, subsdk0,
+sdk, 94,970,608 bytes, no env.txt. Both binaries contain the new "no TV scene" external-display
+code. Ready for the user to test a cabled or AirPlay display inside LiveContainer.
