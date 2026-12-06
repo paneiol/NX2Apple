@@ -57,3 +57,4 @@
 0096-time-mock-clock-gettime-in-the-live-offset-test.patch
 0097-mods-leave-added-code-modules-out-on-ios.patch
 0098-mods-add-a-build-time-inline-hook-relay.patch
+0099-ios-render-on-an-external-screen-without-a-tv-scene.patch

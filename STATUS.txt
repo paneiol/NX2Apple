@@ -1427,3 +1427,36 @@ as the positional argument, as the cache test already did. "Export IPA" still wo
 shell frameworks. BOTW's extract is v1114112 and TOTK's is v720896; the shader images and keys,
 patched_* outputs, profiles and tools are all still in place, so a rebuild is a relink, not a
 recompile.
+
+EXTERNAL DISPLAY RENDERING, INCLUDING INSIDE LIVECONTAINER (2026-12-06 17:30)
+---------------------------------------------------------------------------
+The user asked for the deferred external-display feature (game on the connected display, touch
+pad on the device, working inside LiveContainer). Most of it already existed: front_ios.m has
+DmTVSceneDelegate/DmTVVC/tv_attach/tv_detach, which move only the DmGameView to a TV scene, cap
+the drawable at 1920 across, switch the game to docked and leave the phone as the pad. What was
+missing is the route to it in the two forms the user runs: the shared shell declares only
+UIWindowSceneSessionRoleApplication in frontend-ios/Shell/project-shell.yml, so iOS never offers
+it an external-display scene, and inside LiveContainer it is the container's own scene manifest
+that iOS reads (LiveContainer/Info.plist declares no external-display role either), so the
+guest's declaration would not help. Naming DmTVSceneDelegate in the shell's plist is not an
+option anyway: shell game classes are renamed per framework (gen_objc_namespace.py), and the
+template can only be rebuilt on a Mac.
+
+Fix, engine-only so it needs no shell rebuild and no new entitlement: front_ios.m now also
+watches UIScreenDidConnectNotification/UIScreenDidDisconnectNotification and, when another
+screen is present and no TV scene has connected, puts a plain UIWindow on it
+(initWithFrame: + window.screen, root DmTVVC, not key) and calls the same tv_attach(). iOS stops
+mirroring and shows that window instead. On disconnect or when a real TV scene arrives the window
+is closed again; the scene route still wins where it is declared (the single-game app).
+window_screen() (windowScene.screen ?: window.screen) is now used for the drawable scale, the
+refresh rate and the EDR headroom, which a scene-less window could not provide before. The
+watchers and the window are removed in front_ios_teardown, so returning to the shell's library
+never leaves a window on the TV. docs/settings.md's TV section documents both routes and their
+log lines ("TV connected" vs "external screen ... no TV scene").
+
+Built with the bundled engine so the shader key still matches (iOS shaders reused, 0:02): TOTK's
+framework relinked in 1:58 to 94,970,608 bytes and contains the new "no TV scene" strings and the
+UIScreenDidConnectNotification reference. BOTW is being rebuilt with DM_MODS still pointing at
+the BatchCooking release so its relay mod stays. Still to do: repack the shell IPA with both
+frameworks and have the user test a cabled/AirPlay display inside LiveContainer. Chromecast
+remains out of scope (it is a Google Cast stream, not an iOS external screen).

@@ -1,0 +1,181 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: seedds <seedds@gmail.com>
+Date: Sat, 6 Dec 2026 17:35:00 +0100
+Subject: [PATCH] ios: render on an external screen without a TV scene
+
+The TV scene route needs the app itself to declare an external-display scene: the shared shell declares only the application role, and LiveContainer reads its own scene manifest rather than the guest's, so a display by cable or AirPlay only mirrors the device. Watch the screens directly and put a plain UIWindow on the other one, reusing tv_attach()/tv_detach() (docked mode, the phone left as the pad, the 1080p cap). The scene route still wins where it is declared; scale, refresh rate and EDR headroom now come from the window's screen whether it has a scene or not, and the window is closed on teardown.
+
+Upstream-Status: pending
+Reason: External-display output in the shared shell and inside LiveContainer, where no external-display scene can be declared
+Issue: none
+
+---
+diff --git a/dm/ios/Sources/front_ios.m b/dm/ios/Sources/front_ios.m
+index da57c61..9b63997 100644
+--- a/dm/ios/Sources/front_ios.m
++++ b/dm/ios/Sources/front_ios.m
+@@ -45,6 +45,9 @@ void dm_prewarm_upload_schedule(void);
+ int dm_locate_game_data(void);   // main.m: (re)decide where the game data is; NO when there still is none
+ 
+ static CAMetalLayer *g_layer;
++static UIScreen *window_screen(UIWindow *w) {   // a scene window's screen, or the screen a plain window was put on (an external display with no TV scene)
++    return w.windowScene.screen ?: w.screen;
++}
+ static void front_ios_notify_setup(void);
+ static void front_ios_notify_ask(void);
+ static void front_ios_power_watch(void);
+@@ -74,7 +77,7 @@ static UILabel *front_ios_fps_label(void);
+ - (void)layoutSubviews {   // render at the pixels of the screen the view is on (an iPad window can move to another), at most maxPixelWidth across
+     [super layoutSubviews];
+     CAMetalLayer *l = (CAMetalLayer *)self.layer;
+-    UIScreen *screen = self.window.windowScene.screen;
++    UIScreen *screen = window_screen(self.window);
+     CGFloat scale = screen ? screen.nativeScale : MAX(self.traitCollection.displayScale, 1);
+     if (self.maxPixelWidth > 0) scale = MIN(scale, self.maxPixelWidth / MAX(self.bounds.size.width, 1));
+     l.contentsScale = scale;
+@@ -84,6 +87,9 @@ static UILabel *front_ios_fps_label(void);
+ }
+ @end
+ static void tv_attach(void);
++static void ext_legacy_close(void);
++static void ext_screen_poll(void);
++static void ext_screen_watch(void);
+ 
+ @interface DmRootView : UIView
+ @end
+@@ -300,6 +306,7 @@ void front_ios_resolve_auto_screen_aspect(CGSize sz, UIEdgeInsets insets, NSInte
+     }
+     if (self.launched || !front_ios_boot_ok()) return;
+     self.launched = YES; g_root = self;
++    ext_screen_watch();   // a display that is already connected, or one plugged in later (no TV scene needed)
+     self.hasLauncher = dm_show_launcher((__bridge void *)self, launcher_done);
+     if (!self.hasLauncher) [self startGame];   // the settings screen first (Launcher.swift), when the app has one
+     front_ios_notify_ask();
+@@ -368,7 +375,8 @@ static void tv_attach(void) {
+     // Taken from the picture, not the screen, so a display of another shape still gets the full 1920 pixels across the picture (DmGameView layoutSubviews applies it)
+     v.maxPixelWidth = 1920;
+     [g_tv.rootViewController.view addSubview:v]; [g_tv.rootViewController.view setNeedsLayout]; [g_root.view setNeedsLayout];   // the phone's pad takes the whole screen
+-    CGRect f = dm_aspect_fit(g_tv.bounds, g_picture_aspect); CGFloat scale = MIN(g_tv.windowScene.screen.nativeScale, 1920.0 / MAX(f.size.width, 1));
++    CGRect f = dm_aspect_fit(g_tv.bounds, g_picture_aspect); UIScreen *ts = window_screen(g_tv);
++    CGFloat scale = MIN(ts ? ts.nativeScale : 1, 1920.0 / MAX(f.size.width, 1));
+     if (g_tv_mode_was < 0) g_tv_mode_was = dm_opmode();
+     dm_set_opmode(1); dm_gamepad_opmode_changed();
+     LOG("front end: TV connected (%.0fx%.0f points), the picture moves there at %.0fx%.0f, console mode", g_tv.bounds.size.width, g_tv.bounds.size.height, f.size.width * scale, f.size.height * scale);
+@@ -441,14 +449,61 @@ bool dm_setting_live(const char *env, const char *value) {
+ }
+ @implementation DmTVSceneDelegate
+ - (void)scene:(UIScene *)scene willConnectToSession:(UISceneSession *)session options:(UISceneConnectionOptions *)o {
++    ext_legacy_close();   // the scene route wins: a plain external window made before it connected goes away
+     self.window = [[UIWindow alloc] initWithWindowScene:(UIWindowScene *)scene];
+     self.window.rootViewController = [DmTVVC new];
+     self.window.hidden = NO;   // without a window iOS goes on mirroring the phone; not key, so the phone's window keeps the keyboard
+     g_tv = self.window; tv_attach();
+ }
+-- (void)sceneDidDisconnect:(UIScene *)s { if (g_tv == self.window) tv_detach(); self.window = nil; }
++- (void)sceneDidDisconnect:(UIScene *)s { if (g_tv == self.window) tv_detach(); self.window = nil; ext_screen_poll(); }
+ @end
+ 
++// An external display that never becomes a TV scene. The scene route above needs the app itself to declare
++// UIWindowSceneSessionRoleExternalDisplayNonInteractive in its Info.plist, and the shared shell does not declare it
++// (its game classes are also namespaced per framework, so it could not name DmTVSceneDelegate anyway); inside
++// LiveContainer it is the container's own scene manifest that iOS reads, not the guest's, so a display by cable or
++// AirPlay would only ever mirror the device. A plain UIWindow put on the other UIScreen needs no declaration at all:
++// iOS stops mirroring and shows that window instead. Everything else (docked mode, the phone left as the pad, the
++// 1080p cap) is the same tv_attach()/tv_detach() the scene route uses.
++static UIWindow *g_ext_win;
++static id g_ext_obs[2];
++static void ext_legacy_close(void) {
++    if (!g_ext_win) return;
++    if (g_tv == g_ext_win) tv_detach();   // the picture goes back to the phone before the window goes
++    g_ext_win.hidden = YES; g_ext_win.rootViewController = nil; g_ext_win = nil;
++}
++static UIScreen *ext_screen_now(void) {
++    UIScreen *own = window_screen(g_root.view.window);
++    for (UIScreen *s in UIScreen.screens) {
++        if (own ? s == own : s == UIScreen.mainScreen) continue;
++        return s;
++    }
++    return nil;
++}
++static void ext_screen_poll(void) {
++    if (!g_root) return;
++    if (g_tv && g_tv != g_ext_win) { ext_legacy_close(); return; }   // a TV scene has the picture
++    UIScreen *s = ext_screen_now();
++    if (s && !g_ext_win) {
++        UIWindow *w = [[UIWindow alloc] initWithFrame:s.bounds];
++        w.screen = s; w.rootViewController = [DmTVVC new]; w.hidden = NO;   // not key, so the phone keeps the keyboard
++        g_ext_win = w; g_tv = w;
++        LOG("front end: external screen %.0fx%.0f points, native scale %.2f (%lu screens, no TV scene): the picture goes there",
++            s.bounds.size.width, s.bounds.size.height, s.nativeScale, (unsigned long)UIScreen.screens.count);
++        tv_attach();
++    } else if (!s && g_ext_win) {
++        LOG("front end: external screen gone");
++        ext_legacy_close();
++    }
++}
++static void ext_screen_watch(void) {
++    if (g_ext_obs[0]) return;
++    NSNotificationCenter *nc = NSNotificationCenter.defaultCenter;
++    g_ext_obs[0] = [nc addObserverForName:UIScreenDidConnectNotification object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *n) { (void)n; ext_screen_poll(); }];
++    g_ext_obs[1] = [nc addObserverForName:UIScreenDidDisconnectNotification object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *n) { (void)n; ext_screen_poll(); }];
++    ext_screen_poll();
++}
++
+ // Thermal state and screen brightness for the power and present rows every 300 frames (hle_nvn.c; its weak defaults return -1 on the Mac). thermalState: 0 nominal, 1 fair, 2 serious, 3 critical.
+ // Brightness is read on the main thread at start and on each change; every change of the thermal state and of Low Power Mode (which lowers the CPU clock) is logged with the time since launch
+ static _Atomic double g_brightness = -1;
+@@ -533,11 +588,11 @@ static _Atomic int g_screen_hz;
+ int front_screen_max_fps(void) { return atomic_load_explicit(&g_screen_hz, memory_order_relaxed); }
+ static void hdr_screen_for(UIScreen *s);
+ static void screen_refresh(void) {
+-    UIWindowScene *ws = (g_root.game ?: g_root.view).window.windowScene;
+-    if (!ws) for (UIScene *s in UIApplication.sharedApplication.connectedScenes)
+-        if ([s isKindOfClass:UIWindowScene.class] && [s.session.role isEqualToString:UIWindowSceneSessionRoleApplication]) { ws = (UIWindowScene *)s; break; }
+-    if (ws) hdr_screen_for(ws.screen);
+-    int hz = ws ? (int)ws.screen.maximumFramesPerSecond : 0, lpm = dm_low_power_now();
++    UIScreen *scr = window_screen((g_root.game ?: g_root.view).window);
++    if (!scr) for (UIScene *s in UIApplication.sharedApplication.connectedScenes)
++        if ([s isKindOfClass:UIWindowScene.class] && [s.session.role isEqualToString:UIWindowSceneSessionRoleApplication]) { scr = ((UIWindowScene *)s).screen; break; }
++    if (scr) hdr_screen_for(scr);
++    int hz = scr ? (int)scr.maximumFramesPerSecond : 0, lpm = dm_low_power_now();
+     if (hz <= 0) return;   // no screen yet: keep what was read
+     if (lpm && hz > 60) hz = 60;
+     int was = atomic_exchange_explicit(&g_screen_hz, hz, memory_order_relaxed);
+@@ -554,7 +609,7 @@ static int g_hdr_mode;   // main thread: the mode the layer has
+ static void hdr_screen_for(UIScreen *s) {   // main thread: the screen's headroom to the present
+     if (s) mtl_present_edr((float)s.potentialEDRHeadroom, (float)s.currentEDRHeadroom);
+ }
+-static void hdr_screen(void) { hdr_screen_for((g_root.game ?: g_root.view).window.windowScene.screen); }
++static void hdr_screen(void) { hdr_screen_for(window_screen((g_root.game ?: g_root.view).window)); }
+ void front_layer_hdr(int mode) {
+     if (atomic_exchange(&g_hdr_want, mode) == mode) return;
+     dispatch_async(dispatch_get_main_queue(), ^{
+@@ -958,6 +1013,7 @@ static void front_ios_teardown(void) {
+     [g_fps_timer invalidate]; g_fps_timer = nil;
+     [g_hq_timer invalidate]; g_hq_timer = nil;
+     for (int i = 0; i < (int)(sizeof g_obs / sizeof *g_obs); i++) if (g_obs[i]) { [NSNotificationCenter.defaultCenter removeObserver:g_obs[i]]; g_obs[i] = nil; }
++    for (int i = 0; i < (int)(sizeof g_ext_obs / sizeof *g_ext_obs); i++) if (g_ext_obs[i]) { [NSNotificationCenter.defaultCenter removeObserver:g_ext_obs[i]]; g_ext_obs[i] = nil; }
+     g_audio_bg = g_audio_intr = g_session_off = 0;
+     [[AVAudioSession sharedInstance] setActive:NO withOptions:AVAudioSessionSetActiveOptionNotifyOthersOnDeactivation error:nil];
+     if (g_notify_delegate) {
+@@ -969,6 +1025,7 @@ static void front_ios_teardown(void) {
+     [g_hq_hold removeFromSuperlayer]; g_hq_hold = nil; g_hq_ring = nil;
+     dm_amiibo_picker_teardown();
+     if (g_tv) tv_detach();
++    ext_legacy_close();   // the library must not come back to a plain window still on the external display
+     if (g_root) {
+         [g_root.fps removeFromSuperview]; g_root.fps = nil;
+         [g_root.pad removeFromSuperview]; g_root.pad = nil;
+diff --git a/docs/settings.md b/docs/settings.md
+index cbc5e15..849426d 100644
+--- a/docs/settings.md
++++ b/docs/settings.md
+@@ -314,6 +314,8 @@ Apps packed with a contribution inbox show **Contribute prewarm lists automatica
+ 
+ Connect a TV or monitor by cable, or start Screen Mirroring to an Apple TV or AirPlay TV. The game fills it in 16:9 at up to 1080p and switches to **Docked**. The iPhone or iPad keeps its touch controls. With a physical controller connected, the touch controls and settings gear hide. Disconnect the controller to use touch again, or disconnect the TV to bring the picture and gear back to the device in its earlier mode. AirPlay adds some delay; a cable has almost none.
+ 
++This works in the single-game app, in the shared shell and inside LiveContainer. Where the app declares an external-display scene, iOS hands it the TV as a scene of its own; where it cannot (the shell does not declare one, and LiveContainer reads its own scene manifest rather than the guest's), the game puts a window on the other screen itself when it appears, so the picture still moves there instead of mirroring. The log line is `front end: TV connected …` in the first case and `front end: external screen … (no TV scene)` in the second.
++
+ ## Settings in a file
+ 
+ A line like `DM_PRESENT_SNAP=0` in `Documents/env.txt` (in the Files app, under the app's name) sets a setting from the file: the settings screen shows it greyed out, and the file wins over your choice and the game's default. Fully close and reopen the app after editing the file. The variables:
