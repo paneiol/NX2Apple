@@ -1384,3 +1384,26 @@ the image has to be packed again from extract/v720896/RomFS.img (identity: title
 b40894a7d578ada941d88d1e1f36df46d98cf73e7f5afa54fe01f2ff536cbe56). The shell IPA at
 shell/export/NX2Apple.ipa is unchanged (88,447,820 bytes, 137 entries) and still carries BOTW's
 subsdk9 relay framework and TOTK's clean one.
+
+BOTW CLEANUP AND FREE-SPACE PASS (2026-12-06 12:45)
+--------------------------------------------------
+The user is short of disk space and asked whether the NSPs are still needed. They are not needed
+for a rebuild (the build folder is a complete input: extract/v*/ExeFS + RomFS.img, and the driver
+takes it with no keys), but BOTW's NSP no longer exists anywhere in Downloads, so BOTW's extract
+is the only copy of its game data and the TOTK NSPs are the last master copy of that game. The
+NSPs were therefore left untouched (base 15.97 GB + update 0.49 GB = 16.46 GB). Note for later:
+the GUI's game entry is keyed on the .nsp (model.py refuses to start when base_path is not a
+file), so deleting the TOTK NSPs would make its GUI build button report missing inputs even
+though the CLI build-folder path still works; "Export IPA" needs neither.
+
+Deleted on request: BOTW ipa/ (1.42 GB of link intermediates) and relay_test/ (0.04 GB of relay
+scratch); BOTW games/ (15.84 GB packed image, already installed on the iPad, repackable from
+01007EF00011E000_build/extract/v1114112/RomFS.img; identity title 01007ef00011e000, v1114112,
+bytes 15131699782, sha256 e265bf2c3cd6868dda194f3d80ada34e159ccd39de18c1c1d9f752af938a38e2);
+and 435 stale AppData\Local\Temp entries whose newest file was more than two days old (10.46 GB,
+including the 2.15 GB gd2h1ja5 .NET/Visual Studio scratch, the 0.92 GB nu1 NSP .nca extraction
+from 29/11 and the 0.23 GB nsbA4E2.tmp installer folder). Temp went 13.19 -> 2.73 GB; opencode's
+session temp was excluded and 11 locked entries were skipped. BOTW's shader/cache (2.15 GB) was
+deliberately kept, as were both games' extract/, shader/ios/ images and keys, patched_*, profile,
+tools and shell-framework. C: free space went from 41.2 GB before the pass to 52.9 GB after
+(41.2 -> 42.7 after the BOTW intermediates, then +15.8 GB for the image and +10.1 GB for Temp).
