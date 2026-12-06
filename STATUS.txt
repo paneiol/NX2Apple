@@ -1358,3 +1358,29 @@ shader/ios + shader/pkg (3.0 GB, stage 4 is skipped), patched_v720896 + key, pro
 optional leftovers were offered but not deleted, since the user still had to copy the .img:
 shader/cache (4.7 GB; only speeds up a rebuild after an engine update) and ipa/build/ios/win/
 {Gen,obj_fw,Payload} (111 MB; regenerated, about a minute of relinking).
+
+FULL CLEANUP OF THE TOTK BUILD FOLDER (2026-12-06 12:30)
+-------------------------------------------------------
+The user then asked for the full cleanup. Before deleting the 4.7 GB compile cache I checked that
+a next build does not need it: with shader/cache renamed aside, the same build reported
+"iOS shaders (0:01): 28,669 of 28,669 shaders ready, reused (inputs unchanged)" and relinked the
+framework in 0:29. build_shaders() takes the reuse path from sh/ios/b-<chain>.key plus the image
+and chain_tables() from the profile's c1_full.tsv/cb_extent.tsv, so the per-shader store is only
+consulted when the key no longer matches (an engine change to dm/gfx/tools or dm/ios/tools).
+
+Deleted: shader/cache (4.7 GB, and the empty folder the test build recreated), ipa/ (111 MB of
+Gen/obj_fw/Payload link intermediates) and games/ (18.9 GB: the packed image, .img.id and
+.titleid, already on the iPad). Kept: extract/v720896 (RomFS.img 16,256.7 MB, ExeFS, the html
+folder, icon), shader/ios/b-e885e184f677.img + .key (the key is byte-identical to the copy taken
+before the test; first line fd4945ff...), shader/pkg (217 MB), shader/tables, patched_v720896 +
+patched_v720896.key, profile (c1_full.tsv, cb_extent.tsv, the game's tables), tools,
+shell-framework (97 MB, the 12:23 relink) and logs. The build folder went from 23.8 GB in 1,299
+files to 19.1 GB in 146 files; with games/ that is 23.6 GB freed.
+
+A future build reuses extract, rewrite, the shader split and the iOS libraries, then relinks the
+framework in about 30 s; only the shell IPA step remains. To put the game data on another iPad
+the image has to be packed again from extract/v720896/RomFS.img (identity: title
+0100f2c0115b6000, v720896, bytes 17046402254, sha256
+b40894a7d578ada941d88d1e1f36df46d98cf73e7f5afa54fe01f2ff536cbe56). The shell IPA at
+shell/export/NX2Apple.ipa is unchanged (88,447,820 bytes, 137 entries) and still carries BOTW's
+subsdk9 relay framework and TOTK's clean one.
