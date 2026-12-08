@@ -1729,3 +1729,15 @@ This build also logs every AddToPouch call's manager/type/count/armed/quantity (
 manager == [0x3a81678] && type == 7 && count == 1) and each GetMessage the game asks for, so the
 next log shows both why the cook count stays 1 and whether the getter is in the show path.
 IPA 88,500,383 bytes, 144 entries, SHA-256 AE3F8237982580928454B8D6CD373E8AA9BC271720130DCFD78FF8A155987081.
+
+BATCHCOOKING TOTK: THE COOK HOOK NEVER FIRES; PROBES ON THE OTHER TWO ROUTINES (2026-12-08 23:41)
+-------------------------------------------------------------------------------------------------
+With the label changed to T_SimpleInfoText_00 the getter was asked for "CannotPickUpMore" at show
+time, so the original label was right after all (it is not in main's rodata but the game passes it);
+the override now accepts both labels. The same log had no AddToPouch lines even though the user did
+cook, so the batch hook at main+0x20986b0 never runs. The player's cooking action really does call
+it (0x89971c: bl 0x20986b0 with w3=7, w4=1), so either the site is not executed or the game cooks
+through another routine. Added diagnostic relays at CookResult_AddDish (main+0x20a0144, slot 3,
+word d10283ff) and CookingMgr_Cook (main+0x1c56e4c, slot 4, word d10403ff), both pass-through with
+16 forwarded arguments, so the next log shows the real cooking call path. IPA 88,500,929 bytes,
+144 entries, SHA-256 52A04A8019F37EB9CA69CA5A3B636131BCE4666F14EA74A9E20E69C5041B8E63.
