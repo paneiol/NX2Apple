@@ -1616,3 +1616,33 @@ Checked against the recovered 1.4.3 image: all 40 paths exist as replacements (e
 differs) and every file starts with a zstd frame head. Staged the exact layout at Desktop\totk mod\
 ipad\mods\No Shield Damage From Surfing\romfs (0.3 MB) and totk-shield-surfing-for-ipad.zip. No
 rebuild and no IPA change: only that folder needs copying to the iPad.
+
+ON THE DEVICE: 72 MINUTES, ZERO PRESSURE EVENTS, FLAT FOOTPRINT (2026-12-08 11:45)
+------------------------------------------------------------------------------
+The user's log (C:\Users\Utente\Downloads\log.txt, 4.6 MB, 129,600 frames = 72 min at 30 fps,
+TOTK 1.4.3 on the 8 GB iPad) is the first run with patch 0100 and the shield-surfing RomFS mod.
+The mod is live: boot DM_ROMFS_OVERLAY=.../games/0100F2C0115B6000/mods/No Shield Damage From
+Surfing/romfs.
+- [mem] guest memory: memory pool 3.21 GB and the host's margin 3.02 GB (the shader image), room
+  5.94 GB, DM_GUEST_FILE unset: in files; 5 files of 1.00 GB in the app's tmp folder (unlinked,
+  sparse, shared), 5.00 GB mapped.
+- Pressure: warn 0, critical 0, back to normal 0, trims 0 (0 MB) for the whole session. The
+  previous log had 72 critical events, trims that stopped recovering after ~frame 1,200, and the
+  jetsam kill.
+- Footprint: 2.18-3.20 GiB at the 300-frame checkpoints, peak 4.05 GB early, flat at 2.7-3.1 GiB
+  around frame 129,600. Previous run: 3.28 GiB at frame 300, climbing to 5.89-5.99 GiB.
+- Frame pacing: p99 33.34 ms at nearly every checkpoint (30 fps cap, holds of 2 vsyncs), 0-9
+  dropped per 300 frames; the last minute ran 60.37 s of game time in 60.91 s (0.991), 348 frames
+  dropped in 129,600 (0.27%), thermal 0 (the previous run fell off a cliff late in the session).
+- Disk: the guest file had 2.56 GB allocated on the APFS volume and 1.83 GB punched back as holes,
+  9.7 GB free (12.7 purgeable). It maps the whole 5 GB guest block but only touched pages take
+  space, it is unlinked (space returns when the game closes), and DM_GUEST_FILE_MIN_FREE (2 GB
+  default) stops the game before the disk can fill.
+- GPU: resident ~3.0 GB with 3.15 GB headroom; idle uploaded textures freed without pressure
+  28,527 (1,858 MB); AGX "exceeded compiled variants footprint limit" still logs once at startup
+  (Metal's compiled-variant cap, not the pool).
+- Three [RED] texture type mismatch lines (a shader slot declares one Metal type, the texture is
+  bound as another, bound as is): unrelated to the memory path, and the scene rendered.
+The memory work is validated; no further change is needed for the crash. DM_NVN_PREFETCH=0 and
+DM_RENDER_SCALE=0.75 remain manual levers, and the idle-texture retirement is now visible in the
+log (28k textures / 1.8 GB) for anyone who needs more headroom.
