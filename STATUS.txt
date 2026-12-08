@@ -1646,3 +1646,22 @@ Surfing/romfs.
 The memory work is validated; no further change is needed for the crash. DM_NVN_PREFETCH=0 and
 DM_RENDER_SCALE=0.75 remain manual levers, and the idle-texture retirement is now visible in the
 log (28k textures / 1.8 GB) for anyone who needs more headroom.
+
+TOTK BATCHCOOKING ADDED; IPA REPACKED (2026-12-08 15:15)
+-------------------------------------------------------
+The user asked about Desktop\botw cooking mod\dist\BatchCooking-TOTK-Switch-1.4.3.zip. That zip is
+the Atmosphere install; the same folder's BatchCooking-TOTK-Relay-1.4.3.zip is the NX2Apple form
+(subsdk9 byte-identical, plus relay.tsv pinning three main sites at build 277178b7dba1b6d4...).
+It was extracted to Desktop\NX2Apple-mods\0100F2C0115B6000\BatchCookingTOTK, beside BOTW's title
+folder, so the GUI's Mods page now resolves a mod for each game.
+TOTK rebuilt with DM_MODS=Desktop\NX2Apple-mods: mods replaced/added subsdk9 with its hook relay;
+rewrite 4:59 (the added module changes the inputs), shader split and iOS shaders reused, framework
+0:27. DmGame0100F2C0115B6000 is 95,185,360 bytes, modules main, subsdk0, sdk, subsdk9, env.txt
+DM_MODS_ADDED=subsdk9 + DM_MODS_RELAY=1, and still carries the memory patch ("the shader image",
+dm_msl_trailer_bytes) and external display ("no TV scene").
+The shell IPA was repacked with both frameworks: 88,496,888 bytes, 144 entries, SHA-256
+E5CF660127533D95710388C402C276777CF79C6CF19BBF2A5AC2499470ECB349. BOTW is byte-identical to the
+previous IPA (60,790,864 bytes, its own subsdk9 + relay). Only the IPA needs reinstalling; the
+game image, saves and the shield-surfing RomFS overlay on the iPad are unchanged. The mod's own
+README calls it experimental and untested on hardware: test at a cooking pot with a backed-up
+save (ZL+Up opens the selector, Left/Right quantity, Y max, A cook, B cancel).
