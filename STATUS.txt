@@ -1603,3 +1603,16 @@ E4CC195FD2313316F12D12BC673B537FBC7D0313D2881473BF20A2B40B64CEB7. BOTW keeps its
 (subsdk9, DM_MODS_ADDED + DM_MODS_RELAY). Only the IPA needs reinstalling; the packed game image
 on the iPad is unchanged. Device validation of the [mem] line and of the footprint curve is the
 next step.
+
+TOTK'S SHIELD-SURFING MOD IS DATA, SO IT GOES IN THE GAME'S MODS FOLDER (2026-12-08)
+----------------------------------------------------------------------------------
+The IPA carries BOTW's BatchCooking because that mod is code: a subsdk9 plugin with its hook
+relay, compiled into DmGame01007EF00011E000. The TOTK mod at Desktop\totk mod\
+no_shield_damage_from_surfing_143_reduced_friction is RomFS data only (40 Pack/Actor/*.pack.zs),
+and a DmGame framework cannot carry that: --shell-framework returns before bundle_mods, and the
+shared shell reads a game's mods from Documents/games/<title ID>/mods/<mod>/romfs, then sets
+DM_ROMFS_OVERLAY for that game (EngineLaunchPlan.swift, GameMods.swift; README "On the iPhone").
+Checked against the recovered 1.4.3 image: all 40 paths exist as replacements (every stock size
+differs) and every file starts with a zstd frame head. Staged the exact layout at Desktop\totk mod\
+ipad\mods\No Shield Damage From Surfing\romfs (0.3 MB) and totk-shield-surfing-for-ipad.zip. No
+rebuild and no IPA change: only that folder needs copying to the iPad.
