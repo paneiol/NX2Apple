@@ -1696,3 +1696,19 @@ accessor 0x3a81660), both grabbed lists (0x1ad0/0x1ac8 and the second one at 0x1
 each link's SafeString pointer, length and text, dereferencing only pointers inside the guest AS
 range from the exlaunch layout dump. Module 59,277 bytes; TOTK rewrite 4:20, shaders reused; IPA
 88,497,599 bytes, 144 entries, SHA-256 084B2FF5E41351F5AB0CBE05DC58A8950852BE3EA1BEBD877C2BFCDA5FB0B4E4.
+
+BATCHCOOKING TOTK ROOT CAUSE: SafeString +8 IS A CAPACITY, NOT A LENGTH (2026-12-08 19:06)
+-----------------------------------------------------------------------------------------
+The pointer dump answered it. With one mushroom held: PouchMgr 0x70529076a0, grabbed first link
+0x70529091e4, sentinel mgr+0x1ac8 = 0x7052909168, and next == sentinel (exactly one entry). The
+link's SafeString at link-0x50 had text pointer 0x70529091a0 = safe_string+0xc (the inline
+buffer) and the word at +8 = 64, with the text "Item_Mushroom_E" (15 chars). So the structure is
+a sead::FixedSafeString<64>: +8 is the buffer CAPACITY, not an including-NUL length. The mod's
+ReadName required name[length-1] == 0 with length = 64, read byte 63 of a 15-character name, and
+rejected every ingredient, so ZL+Up never opened the selector. The inner-accessor global
+(0x3a81660) held unrelated floats at those offsets, confirming 0x3a81678 is the PouchMgr to use.
+Fix in the user's mod: ReadName now uses a bounded strnlen of the text pointer instead of the
+capacity field; offsets.hpp and .analysis/totk143/FINDINGS.md record the corrected layout.
+Module 59,177 bytes; TOTK rewrite 4:27, shaders reused; IPA 88,497,178 bytes, 144 entries,
+SHA-256 B1ED937E8B7EDEB800445EFAECB639754233E18C9A27FF779202B6DB5C9BE1A9. Next: the selector
+should open (recipe=1 grabbed=1), which then exercises ShowMenu and the SimpleInfo banner.
