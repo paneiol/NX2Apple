@@ -1665,3 +1665,20 @@ previous IPA (60,790,864 bytes, its own subsdk9 + relay). Only the IPA needs rei
 game image, saves and the shield-surfing RomFS overlay on the iPad are unchanged. The mod's own
 README calls it experimental and untested on hardware: test at a cooking pot with a backed-up
 save (ZL+Up opens the selector, Left/Right quantity, Y max, A cook, B cancel).
+
+BATCHCOOKING TOTK: LOADS BUT THE SELECTOR IS DEAD; DIAGNOSTIC BUILD (2026-12-08 16:22)
+------------------------------------------------------------------------------------
+The first modded TOTK IPA boots and plays normally, but ZL+Up does nothing. The device log shows
+the mod is not the problem to load: DM_MODS_ADDED=subsdk9, DM_MODS_RELAY=1, "mods: added modules
+subsdk9 (build-time hook relay)", "main: hook relay page ..., 3 slot(s)", subsdk9 base/relocations/
+DT_INIT, and relay slots 0/1/2 each with a callback and an original trampoline. So exl_main ran,
+the build-ID check passed and all three InstallRelay calls registered. The mod's own log lines do
+not reach log.txt because svc OutputDebugString is printed only with DM_DBG (hle_svc.c case 0x27).
+Added [batch-diag] logging to the user's mod (totk/source/program/game/batch.cpp, notify.cpp):
+the poll hook's pad count and every pad0 button change, ZL+Up with the grabbed-list read result,
+ShowMenu quantity/max, AddToPouch while armed, and why SimpleInfo Present() fails. Rebuilt the
+module with the project-local devkitPro toolchain (deploy/subsdk9 58,403 bytes), rebuilt TOTK
+(rewrite 4:27, shaders reused) and repacked the IPA: 88,497,693 bytes, 144 entries, SHA-256
+993E64901261AD943DDE0683667CDF9F447619DEB2A402E19EF9C4284AF9954D. The framework carries
+"[batch-diag]". Next: the user runs it with DM_DBG=1 in the per-game env.txt and holds ingredients
+at a pot while pressing ZL+Up, to split poll-vs-recipe-vs-UI.
