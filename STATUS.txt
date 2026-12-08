@@ -1567,3 +1567,39 @@ the iPad. patches/0100-mem-budget-the-guest-file-decision-for-the-shader-librari
 the change (hle_svc.c, msl_mount.c, docs/reference/memory.md, the TOTK note; the regenerated
 docs/agents/symptoms.md is deliberately NOT in the patch, since it is a generated file), and
 `python tools/engine.py check` reports 60 patches applying cleanly to b2dbe1d4272b.
+
+TOTK ROMFS RECOVERED FROM THE DEVICE-COPY IMAGE (2026-12-08)
+---------------------------------------------------------
+The user pointed at `[v0]\games\The Legend of Zelda Tears of the Kingdom\The Legend of Zelda
+Tears of the Kingdom.img` (20,284,065,608 bytes): the device export is the very RomFS image with a
+DMMSLTR1 shader trailer appended (the trailer is the chain's shader libraries, e885e184f677, and
+the base ends exactly at the 17,046,402,254 bytes the lost RomFS.img.id records). Recovered
+without copying 17 GB: the file was renamed into extract/v720896/RomFS.img (same volume) and
+truncated at 17,046,402,254 bytes; RomFS.img.id was restored from the games sidecar. Verified
+byte-identical to the deleted extract: size 17,046,402,254 and SHA-256
+b40894a7d578ada941d88d1e1f36df46d98cf73e7f5afa54fe01f2ff536cbe56 (matches the .id), and
+romfs_image.inspect_msl/identity see a valid, trailer-free image. `games/` now holds only
+`<name>/.titleid`; the trailer can be re-appended with romfs_image.py --append-msl from
+shader/ios/b-e885e184f677.img (the GUI's Export game files does it). Free space on C: rose to
+~24 GB. The TOTK rebuild with the memory patch is running; the source-memo stamp (RomFS.img.sources
+keys on the image's size and mtime) will miss once and re-read the RomFS heads, but the shader
+package (content keyed) and the iOS shader image are reused.
+
+The log confirms the patch's premise on the device: `boot: DM_ROMFS=.../Documents/games/
+0100F2C0115B6000/romfs.img` and `[nvn-mtl] shader libraries: embedded trailer in DM_ROMFS
+(b-e885e184f677)`, and the image's header holds 306,910 entries. That image is the same 20.28 GB
+file (base + trailer), so dm_msl_trailer_bytes() returns the trailer's ~3.02 GiB msl_size at
+guest_file_init, and TOTK's 3.21 + 3.02 GB now exceeds the 5.94 GB of room: the [mem] line should
+read "the shader image" and "in files" instead of "half the pool" and "anonymous".
+
+TOTK REBUILT WITH THE MEMORY PATCH; IPA REPACKED (2026-12-08 10:07)
+-------------------------------------------------------------------
+The recovered image made the rebuild cheap: check files 0:09, rewrite 0:03 (reused), shader split
+0:16 (reused, 28,669 shaders), iOS shaders 0:03 (28,669 of 28,669 reused), framework 0:28. TOTK's
+DmGame0100F2C0115B6000 is 94,970,688 bytes with the external-display code ("no TV scene") AND the
+memory patch ("the shader image", dm_msl_trailer_bytes); modules main, subsdk0, sdk, no env.txt.
+The shell IPA was repacked with both frameworks: 88,450,427 bytes, 137 entries, SHA-256
+E4CC195FD2313316F12D12BC673B537FBC7D0313D2881473BF20A2B40B64CEB7. BOTW keeps its relay
+(subsdk9, DM_MODS_ADDED + DM_MODS_RELAY). Only the IPA needs reinstalling; the packed game image
+on the iPad is unchanged. Device validation of the [mem] line and of the footprint curve is the
+next step.
