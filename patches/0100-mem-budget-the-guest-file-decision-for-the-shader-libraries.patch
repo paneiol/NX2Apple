@@ -1,0 +1,96 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: seedds <seedds@gmail.com>
+Date: Tue, 8 Dec 2026 01:00:00 +0100
+Subject: [PATCH] mem: budget the guest-file decision for the shader libraries
+
+guest_file_init compared the pool plus half of it (the texture margin) against the room to the memory limit, ignoring that Metal keeps an owned copy of every shader library it opens (lib_from_map), which is charged memory rather than reclaimable file pages. A game whose packed image is bigger than its texture margin therefore stayed anonymous and grew past the limit as libraries loaded: Tears of the Kingdom's 2.8 GB image against a 1.60 GB margin walked its footprint from 3,284 MiB to 5,891-5,999 MiB over 30,000 frames on an 8 GB iPad. Budget for the larger of the margin and the image, read with the new dm_msl_trailer_bytes() in msl_mount.c, so such a game puts its guest pages in files instead; DM_GUEST_FILE and DM_GUEST_FILE_HOST still win, and a game whose image is smaller than its margin is decided as before.
+
+Upstream-Status: pending
+Reason: Stop games with large packed shader images being jetsam-killed as Metal's owned library copies accumulate
+Issue: none
+
+---
+diff --git a/dm/games/0100F2C0115B6000/README.md b/dm/games/0100F2C0115B6000/README.md
+index a3912a2..7b6825e 100644
+--- a/dm/games/0100F2C0115B6000/README.md
++++ b/dm/games/0100F2C0115B6000/README.md
+@@ -34,6 +34,8 @@ Render conditions, which the host evaluates for every game ([Conditional renderi
+ 
+ ## Memory
+ 
++- **Current: the guest pool now goes in files when the shader image outgrows the texture margin.** A device log (docked, MetalFX, `DM_NVN_PREFETCH=1`, 30 fps) showed the footprint climbing from 3,284 MiB at frame 300 to 5,891-5,999 MiB at frame 30,000 while the texture, staging and residency counters stayed flat: Metal's owned copies of the opened libraries, not a texture leak. `guest_file_init` now budgets for the larger of the texture margin and the packed image (`dm_msl_trailer_bytes`), so this game puts its guest pages in files instead of staying anonymous at 4.81 GB of 5.94 GB of room. See [The guest-file budget ignores the shader libraries](../../../docs/reference/memory.md#the-guest-file-budget-ignores-the-shader-libraries). Device validation is pending; `DM_NVN_PREFETCH=0` and a lower `DM_RENDER_SCALE` remain the manual mitigations.
++
+ - **Current (issue #3240): in-game `pkg_edges_take` null-destination fix and crash/VA diagnostics landed; iPhone VA-exhaustion root cause remains open.** On an iPhone 17 Pro Max (iOS 27.2.1, 1.4.3, commit `3a2a62f705ed`, `--romfs separate --shader-files`, `DM_PSO_MTL4=0`, `DM_NVN_PREFETCH=0`), manifest prewarm succeeded, then gameplay hit two distinct failures with VA exhausted (`449.93–449.97 / 449.99 GB`, `largest free 0.00–0.01 GB`, footprint `2.11–2.28 GB`, headroom `> 1,000 MB`): uncaught `std::bad_alloc` on `_pthread_wqthread` (`<redacted>` framework frames) at frame 11,116, and `SIGSEGV` at `_platform_memmove+0xa8` (`addr=0`, `x2=0x2fe0`) from `pkg_edges_take` at frame 55,987 with `DM_NVN_PREDICT=0` after `malloc(0x3000)` returned `NULL` for edge 1. On commit `90fc507da72f` (with `b9a3364d5`), `pkg_edges_take` did not recur and edge/library failure counters stayed zero, but post-prewarm runs still aborted on `FATAL no memory for the texture registrations (12277760 bytes)` (`mtl_reg_tex`) and on `IOGPUMetalResourcePoolCreatePooledResource` (`rec_thread`, footprint `1.98 GB`, largest free gap `592.0 KB`, `DM_MEMSTAT_DUMP=20` wrote no `.regions`). `memstat.m` now classifies the dyld shared-cache span as `system` (instead of crowding `file` and `other tag 0`), dumps clean regions >= 1 MiB, and triggers `DM_MEMSTAT_DUMP` on elapsed wall time ([Packaged-texture edge snapshot copied into a null allocation](../../../docs/reference/memory.md#packaged-texture-edge-snapshot-copied-into-a-null-allocation)); full phone logs / `.regions` remain needed to attribute the non-dyld `file`/`other` and `malloc` VA growth.
+ - **Current (issue #2965): host mapping ownership corrected; iPhone retest pending.** On an iPhone 17 Pro Max (A19 Pro, iOS 27.2.1), 1.4.3 packed with `--romfs separate --shader-files` aborted during a 26,456-line startup prewarm. Disabling manifest prewarm reached play but still aborted around 27 minutes. Reporter crash census: startup 257 mmap failures, 449.93 GiB VA / 11,824 regions, 0.82 GiB footprint; later play 25,996 regions and 1.86 GiB footprint. The reported host was `82c354b`, shader chain `5ea15f2c8240`, OS build 24B156. The general fix and its remaining validation are in [Shader library mappings exhaust a restricted task map](../../../docs/reference/memory.md#shader-library-mappings-exhaust-a-restricted-task-map); neither startup nor sustained play has been rechecked on this phone.
+ - **Shader-library ownership measurement (Mac only, 2026-11-20):** a standalone loader retained the first 4,096 metallibs of the local `b-8d8fd1496933.img` (199.88 MiB of payload), without running the game or compiling pipelines. On Apple M6 / macOS 27.2.1 26B131, mapped inputs grew the process by 4,003 VM regions and 6.26 MiB footprint; owned copies grew it by 56 regions and 225.13 MiB footprint. Thus copying saved mapping regions at a cost of about 219 MiB charged memory for this subset. This older local chain is neither the reporter's `5ea15f2c8240` nor a patched-phone validation, and does not establish the game's steady FPS or long-session memory limit.
+diff --git a/dm/gfx/nvn/msl_mount.c b/dm/gfx/nvn/msl_mount.c
+index 4167f1c..a4704e5 100644
+--- a/dm/gfx/nvn/msl_mount.c
++++ b/dm/gfx/nvn/msl_mount.c
+@@ -200,6 +200,18 @@ __attribute__((visibility("hidden"))) int dm_msl_trailer_read(const char *rel_pa
+     return ok;
+ }
+ 
++// The packed shader image's total bytes, for the guest-memory budget (hle_svc.c guest_file_init): on iOS Metal
++// keeps an owned copy of every library it opens (lib_from_map), which is charged memory rather than reclaimable
++// file pages, so a large image needs room beside the pool that the texture margin alone never accounted for.
++// 0 when there is no mounted trailer (a game with loose libraries, or no DM_ROMFS).
++__attribute__((visibility("hidden"))) uint64_t dm_msl_trailer_bytes(void) {
++    pthread_mutex_lock(&g_msl_tr_mu);
++    int ok = msl_tr_ensure_locked();
++    uint64_t n = ok ? g_msl_tr_footer.msl_size : 0;
++    pthread_mutex_unlock(&g_msl_tr_mu);
++    return n;
++}
++
+ __attribute__((visibility("hidden"))) int dm_msl_trailer_map(const char *rel_path, msl_map *out) {
+     if (!rel_path || !out) { errno = EINVAL; return 0; }
+     memset(out, 0, sizeof *out);
+diff --git a/dm/host/hle_svc.c b/dm/host/hle_svc.c
+index b7583e3..dc9e6cb 100644
+--- a/dm/host/hle_svc.c
++++ b/dm/host/hle_svc.c
+@@ -235,6 +235,9 @@ static uint64_t guest_host_margin(uint64_t pool) {
+ // Whether the guest goes in files: DM_GUEST_FILE when it is set, otherwise when the game's memory pool and the host's margin (guest_host_margin) do not fit the room to the memory limit
+ // (room 0: no limit known, as on the Mac)
+ static int guest_file_wanted(const char *e, uint64_t pool, uint64_t host, uint64_t room) { return e && *e ? atoi(e) > 0 : room && pool + host > room; }
++// The packed shader image's size (dm/gfx/nvn/msl_mount.c, which the host, its tests, iOS and Windows all compile),
++// or 0 when there is none. A strong reference: a weak one could be dead-stripped and quietly disable the budget.
++extern uint64_t dm_msl_trailer_bytes(void);
+ // A new file of this process's own, never a link's target (O_EXCL, O_NOFOLLOW): one a dead process with the same number left is replaced
+ static int guest_file_open(const char *path) {
+     const int fl = O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC;
+@@ -305,9 +308,17 @@ static void guest_file_init(void) {
+     const double G = 1073741824.0; const char *e = getenv("DM_GUEST_FILE"), *d = getenv("DM_GUEST_FILE_DIR"), *mf = getenv("DM_GUEST_FILE_MIN_FREE");
+ #if TARGET_OS_IPHONE
+     uint64_t room = os_proc_available_memory(), host = guest_host_margin(dm_profile()->app_pool);
++    // Metal owns a copy of every shader library it opens (nvn_mtl.m lib_from_map), which is charged memory rather
++    // than reclaimable file pages: a game with a large packed image can need as much room for it as for its
++    // textures. Tears of the Kingdom's image is 2.8 GB against a 1.60 GB margin, so its 3.21 GB pool stayed
++    // anonymous at 4.81 GB of 5.94 and the libraries then walked the footprint to the limit. Budget for the larger
++    // of the two, so that game puts its guest pages in files (which the kernel can take back) instead of being
++    // killed. A game whose image is smaller than its texture margin is decided as before.
++    uint64_t libs = dm_msl_trailer_bytes ? dm_msl_trailer_bytes() : 0;
++    if (libs > host && !(getenv("DM_GUEST_FILE_HOST") && *getenv("DM_GUEST_FILE_HOST"))) host = libs;
+     int want = guest_file_wanted(e, dm_profile()->app_pool, host, room);
+     LOG("[mem] guest memory: memory pool %.2f GB and the host's margin %.2f GB (%s), room to the memory limit %.2f GB, DM_GUEST_FILE %s: %s", dm_profile()->app_pool / G, host / G,
+-        getenv("DM_GUEST_FILE_HOST") && *getenv("DM_GUEST_FILE_HOST") ? "DM_GUEST_FILE_HOST" : "half the pool", room / G, e && *e ? e : "unset", want ? "in files" : "anonymous");
++        getenv("DM_GUEST_FILE_HOST") && *getenv("DM_GUEST_FILE_HOST") ? "DM_GUEST_FILE_HOST" : libs > guest_host_margin(dm_profile()->app_pool) ? "the shader image" : "half the pool", room / G, e && *e ? e : "unset", want ? "in files" : "anonymous");
+ #else
+     int want = guest_file_wanted(e, dm_profile()->app_pool, guest_host_margin(dm_profile()->app_pool), 0);   // no limit known: only the switch
+ #endif
+diff --git a/docs/reference/memory.md b/docs/reference/memory.md
+index e652517..4fbe162 100644
+--- a/docs/reference/memory.md
++++ b/docs/reference/memory.md
+@@ -846,3 +846,10 @@ The guest address space, heaps, pools, virtual address memory and the allocators
+ - **Where it does not help:** a game that renders into a depth attachment this large: the same standalone program fails a load-and-draw pass into 12288x12288, scissored or not. Ocarina of Time only samples its 12288x12288 texture.
+ - **Check:** `t_zero_depth` (Depth16 and Depth32F from 17x5 to 16384x129, with levels, layers and a cube, poisoned and read back as zero on the GPU, and the number of copies a level takes; under the Metal validation layer). With the clear pass, its copy counts fail.
+ - **Found on:** [The Legend of Zelda: Ocarina of Time](../../dm/games/0400486024DEC000/README.md) (PR #2306: an M3 Pro, where about half the save loads ended at the 32-failures stop; 203 runs on its build with copies for depth textures of 16 MB and more, and a retry throttle not landed here, none failed).
++
++### The guest-file budget ignores the shader libraries
++
++- **Symptom:** a game with a large packed shader image is jetsam-killed after sustained play on iOS: the footprint climbs by roughly the size of the libraries it has opened, while the texture and residency counters stay flat and the pressure trims stop recovering anything. The log's `[mem] guest memory` line says `anonymous`.
++- **Cause:** `lib_from_map` gives Metal allocator-owned bytes for every library it opens (the fix for [Shader library mappings exhaust a restricted task map](#shader-library-mappings-exhaust-a-restricted-task-map)), which is charged memory that nothing reclaims. `guest_file_init` decided whether the guest pool could stay anonymous from the pool plus half of it for textures alone, so a game whose image is larger than that margin fitted on paper and then grew past the limit.
++- **Fix:** general (`hle_svc.c` `guest_file_init`): budget for the larger of the texture margin and the packed image, read with the new `dm_msl_trailer_bytes()` in `msl_mount.c` (the trailer's `msl_size`). A game whose image is bigger than its texture margin puts its guest pages in files, where the kernel can take them back, instead of being killed; `DM_GUEST_FILE` and `DM_GUEST_FILE_HOST` still win. A game whose image is smaller than its margin is decided exactly as before.
++- **Found on:** [Tears of the Kingdom](../../dm/games/0100F2C0115B6000/README.md): a 2.8 GB image against a 1.60 GB margin, 3.21 GB pool and 5.94 GB of room, footprint 3,284 MiB at frame 300 climbing to 5,891-5,999 MiB at frame 30,000 on an 8 GB iPad. Validation on the device is pending.

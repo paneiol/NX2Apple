@@ -1486,3 +1486,84 @@ shell/export/NX2Apple.ipa is repacked with both: 88,450,073 bytes, 137 entries, 
 subsdk9, 60,774,272 bytes, env DM_MODS_ADDED=subsdk9 + DM_MODS_RELAY=1. TOTK: main, subsdk0,
 sdk, 94,970,608 bytes, no env.txt. Both binaries contain the new "no TV scene" external-display
 code. Ready for the user to test a cabled or AirPlay display inside LiveContainer.
+
+TOTK MEMORY CLIMB: LOG ANALYSIS (2026-12-08)
+-------------------------------------------
+The user reports TOTK being killed after a while on the iPad, with fps drops. Their log (6,035
+lines, frames 1..31738, docked 1080p, MetalFX upscale, DM_PSO_MTL4=1, DM_NVN_PREFETCH=1,
+DM_FPS_TARGET=30) shows footprint climbing from 3,284 MiB at frame 300 to 5,891-5,999 MiB at
+frame 30,000 (+~2.7 GB in ~17 minutes) and still rising when the log ends. It is a creep, not a
+steady state. The device has 7,908 MB; at the end the system shows free ~200 MB, wired ~2,100 MB,
+compressed ~2,700 MB, file-backed ~800 MB. Memory pressure went critical 72 times; the engine's
+trims stopped at 66 events / 906 MB very early (frame ~1,200), so pressure handling is no longer
+recovering anything meaningful.
+
+What does NOT explain it: CPU-written textures alive (914 -> 3,388, flat after the first minute),
+residency set (~1.06 GB, flat), GPU staging (~1.7 GB, flat), render targets covered now (~130),
+GPU texture storage regions (~970). What DOES fit: the shader libraries. TOTK's packed iOS image
+is 2.8 GB over 28,669 shaders, and the issue #2965 fix (lib_from_map in nvn_mtl.m) makes iOS hand
+Metal allocator-OWNED dispatch data instead of a file mapping, to stop VA exhaustion. Owned copies
+are charged memory that nothing reclaims, so as more of the game's libraries are opened the
+footprint grows by about the size of the opened subset - matching the +2.7 GB. docs/settings.md's
+Shader prefetch row describes the same family of failure ("every library of the program is opened
+whether a draw uses it or not ... iOS ends the app after a few minutes", Persona 5 Royal).
+
+Candidate directions, in order of attractiveness: (1) on iOS serve packed-image libraries as
+subranges of ONE shared dispatch_data for the whole .img instead of per-library owned copies -
+one mapping (no VA problem) and file-backed pages the kernel can evict (no charged growth);
+(2) an LRU that drops owned library data under pressure; (3) settings-only mitigation the user
+can apply now: DM_NVN_PREFETCH=0, DM_RENDER_SCALE=0.75, DM_PSO_PREBUILD=0. A reference for (1)'s
+trade-off is in the TOTK note: copying 4,096 libraries cost ~219 MiB more than mapping them, and
+the owned-input change was made specifically because retained file mappings exhausted the task
+map - so the subrange approach must keep exactly one mapping for the whole image, not one per
+library.
+
+MEMORY PATCH IMPLEMENTED: BUDGET FOR THE SHADER IMAGE (2026-12-08)
+-----------------------------------------------------------------
+What landed (a general rule, not a TOTK special case):
+- dm/gfx/nvn/msl_mount.c gains dm_msl_trailer_bytes(), which mounts the DMMSLTR1 trailer if needed
+  and returns its msl_size (0 when there is no trailer or no DM_ROMFS).
+- dm/host/hle_svc.c guest_file_init now budgets for the larger of the texture margin (half the
+  pool) and that image size, before guest_file_wanted() decides anonymous vs file-backed. The
+  decision was previously pool + half the pool against os_proc_available_memory(), which ignored
+  that Metal keeps an owned copy of every opened library. TOTK: pool 3.21 + max(1.60, 2.74) =
+  5.95 GB against 5.94 GB of room, so it now goes in files; BOTW's image is smaller than its
+  margin, so its decision is unchanged. DM_GUEST_FILE and DM_GUEST_FILE_HOST still override, and
+  the log line names the reason ("the shader image" or "half the pool"). The symbol is a strong
+  extern on purpose: a weak one could be dead-stripped and silently turn the budget off.
+- docs/reference/memory.md gains "The guest-file budget ignores the shader libraries"
+  (Symptom/Cause/Fix/Found on), the TOTK note's Memory section links it, and
+  dm/tools/docs_symptoms.py regenerated the index (1,867 symptoms). It needs PYTHONUTF8=1 on
+  Windows: it calls read_text() with no encoding and one document is not cp1252-clean.
+
+Expected on the device: the [mem] guest memory line says "in files" for TOTK, the guest's 3.2 GB
+becomes reclaimable, and the footprint no longer climbs to the limit as libraries load. This does
+not shrink the libraries themselves; it makes room for them. Device validation is still needed,
+and DM_NVN_PREFETCH=0 / DM_RENDER_SCALE=0.75 remain the manual levers if it is not enough.
+
+BLOCKER: TOTK's RomFS.img is gone from the PC (2026-12-08)
+---------------------------------------------------------
+The TOTK rebuild failed with "[RED] ... extract\v720896: no valid RomFS.img". The folder now holds
+only ExeFS, html, control.nacp, icon.jpg, extract.key, html.key and RomFS.img.sources:
+RomFS.img, RomFS.img.formats and RomFS.img.id have been deleted outside my cleanup (I never
+removed them; the last good build was 06/12 20:05). A search of C:\Users\Utente finds no other
+copy, and both TOTK NSPs were deleted on the user's request, so it cannot be re-extracted. BOTW's
+extract is intact and its build is running with the memory patch. Recovery for TOTK: copy
+romfs.img back from the iPad (Documents/games/0100F2C0115B6000/romfs.img, the file the log's
+DM_ROMFS points at) to extract/v720896/RomFS.img. Its RomFS.img.id content is known and can be
+rewritten (title 0100f2c0115b6000, v720896, bytes 17046402254, sha256 b40894a7...536cbe56). Free
+space on C: is 21.9 GB, down from 84.2 GB, so the disk has also been filling with other things.
+
+MEMORY PATCH BUILT INTO BOTW; TOTK WAITS ON THE ROMFS (2026-12-08 01:05)
+-----------------------------------------------------------------------
+BOTW rebuilt cleanly with the patch (rewrite, shader split and iOS shaders all reused, framework
+in 0:19): 60,790,864 bytes, containing "the shader image" and dm_msl_trailer_bytes, and still
+main, subsdk0, sdk, subsdk9 with DM_MODS_ADDED=subsdk9 + DM_MODS_RELAY=1. The shell IPA is
+repacked: 88,450,817 bytes, 137 entries, SHA-256
+D262FEB0E85DE3DFD6C719B25BAE39A10C3DEE4CEE8435231BE60FCE32DAB9D9. BOTW has both the
+external-display and the memory changes; TOTK still has only external display, because its
+RomFS.img is missing (see the blocker above) and cannot be rebuilt until the file comes back from
+the iPad. patches/0100-mem-budget-the-guest-file-decision-for-the-shader-libraries.patch carries
+the change (hle_svc.c, msl_mount.c, docs/reference/memory.md, the TOTK note; the regenerated
+docs/agents/symptoms.md is deliberately NOT in the patch, since it is a generated file), and
+`python tools/engine.py check` reports 60 patches applying cleanly to b2dbe1d4272b.
