@@ -1712,3 +1712,20 @@ capacity field; offsets.hpp and .analysis/totk143/FINDINGS.md record the correct
 Module 59,177 bytes; TOTK rewrite 4:27, shaders reused; IPA 88,497,178 bytes, 144 entries,
 SHA-256 B1ED937E8B7EDEB800445EFAECB639754233E18C9A27FF779202B6DB5C9BE1A9. Next: the selector
 should open (recipe=1 grabbed=1), which then exercises ShowMenu and the SimpleInfo banner.
+
+BATCHCOOKING TOTK: THE SELECTOR OPENS; THE BANNER LABEL AND THE COOK GATE (2026-12-08 21:05)
+-------------------------------------------------------------------------------------------
+After the SafeString fix, ZL+Up opens the selector (recipe=1 grabbed=1), ShowMenu tracks Left/Right
+and Y (quantity/maximum correct), and Present() finds the SimpleInfo object. Two problems remained:
+the text only shows after cooking, and the batch still cooks one dish (no "AddToPouch armed" line).
+Disassembly of the show routine 0x214f0cc: it returns early when [obj+0x260] != 0 (low word = shown
+flag, high word = the 10.0f timer the mod's clear resets), and it builds its message from file
+"LayoutMsg/SimpleInfo_00" (0x2c15ff7) with label "T_SimpleInfoText_00" (0x2ccc35a). The mod's
+GetMessage hook only replaced the text for label "CannotPickUpMore", which does not exist anywhere
+in 1.4.3's rodata, so the override never fired. Fixed the label to T_SimpleInfoText_00. Note for
+future string work: main's rodata runtime base is 0x2bba000 (text_size 0x2bb9c00 rounded up to a
+page); Pa_Info_00 at 0x2c473b7 confirms it.
+This build also logs every AddToPouch call's manager/type/count/armed/quantity (the gate is armed &&
+manager == [0x3a81678] && type == 7 && count == 1) and each GetMessage the game asks for, so the
+next log shows both why the cook count stays 1 and whether the getter is in the show path.
+IPA 88,500,383 bytes, 144 entries, SHA-256 AE3F8237982580928454B8D6CD373E8AA9BC271720130DCFD78FF8A155987081.
