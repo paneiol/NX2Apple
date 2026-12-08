@@ -1682,3 +1682,17 @@ module with the project-local devkitPro toolchain (deploy/subsdk9 58,403 bytes),
 993E64901261AD943DDE0683667CDF9F447619DEB2A402E19EF9C4284AF9954D. The framework carries
 "[batch-diag]". Next: the user runs it with DM_DBG=1 in the per-game env.txt and holds ingredients
 at a pot while pressing ZL+Up, to split poll-vs-recipe-vs-UI.
+
+BATCHCOOKING TOTK DIAGNOSIS: INPUT WORKS, THE GRABBED-LIST READ FAILS (2026-12-08 17:53)
+--------------------------------------------------------------------------------------
+With DM_DBG=1 in the per-game env.txt the mod's logs appear ([guest] ...). It starts correctly:
+"Batch Cooking is running on TOTK 1.4.3 (relay: batch=1 notify=1)". The controller relay fires
+(FilterPads mgr=0x7013b999f0 count=2), pad0 buttons show 0x2100 = ZL(0x100)+Up(0x2000), and the
+mod sees the combo. Every ZL+Up then logs "recipe=0 grabbed=0 groups=0": ReadRecipe() returns
+false, so the selector never opens. The failure is in the mod's PouchMgr/grabbed-list assumptions,
+not in NX2Apple's input path and not in "not being a Switch".
+Second diagnostic build: on ZL+Up it also dumps both PouchMgr globals (0x3a81678 and the inner
+accessor 0x3a81660), both grabbed lists (0x1ad0/0x1ac8 and the second one at 0x1d88/0x1d80), and
+each link's SafeString pointer, length and text, dereferencing only pointers inside the guest AS
+range from the exlaunch layout dump. Module 59,277 bytes; TOTK rewrite 4:20, shaders reused; IPA
+88,497,599 bytes, 144 entries, SHA-256 084B2FF5E41351F5AB0CBE05DC58A8950852BE3EA1BEBD877C2BFCDA5FB0B4E4.
